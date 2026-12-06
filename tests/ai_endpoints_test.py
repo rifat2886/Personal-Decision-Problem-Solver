@@ -122,6 +122,8 @@ import time
 import urllib.error
 import urllib.request
 
+from gmail_helper import verify_user
+
 PASS = 0
 FAIL = 0
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -319,11 +321,22 @@ def stop_server(proc):
         proc.kill()
 
 
-def register_login(port, username, password):
+def register_login(port, data_dir, username, password, is_cpp=True):
+    # Gmail batch (2026-12-06): registration takes an email and
+    # login stays blocked until the verification link is clicked;
+    # verify from the mail log (log mode) before logging in.
+    # The Python server has no verification gate, so is_cpp=False
+    # skips the verify step there.
     status, body = req(port, "POST", "/api/register",
-                       body={"username": username, "password": password})[:2]
+                       body={"username": username, "password": password,
+                             "email": f"{username}@example.com"})[:2]
     if status != 201:
         return None, f"register {status} {body}"
+    if is_cpp:
+        ok, why = verify_user(f"http://127.0.0.1:{port}", data_dir,
+                              username, f"{username}@example.com")
+        if not ok:
+            return None, f"verify {why}"
     status, body = req(port, "POST", "/api/login",
                        body={"username": username, "password": password})[:2]
     if status != 200 or "token" not in body:
@@ -382,9 +395,9 @@ def main():
         status, _ = req(port, "GET", "/api/ai/history")[:2]
         check("history without login 401", status == 401, str(status))
 
-        token_a, err = register_login(port, "alice", "AlicePass1")
+        token_a, err = register_login(port, data1, "alice", "AlicePass1")
         check("register+login alice", token_a is not None, err)
-        token_b, err = register_login(port, "bob", "BobPass123")
+        token_b, err = register_login(port, data1, "bob", "BobPass123")
         check("register+login bob", token_b is not None, err)
 
         # 1b. Validation: 400s, and none of them may call Gemini.
@@ -2095,7 +2108,7 @@ def main():
         procs.append(p2)
         port2 = int(p2.args[p2.args.index("--port") + 1])
         check("multiline server starts", wait_for_server(port2))
-        token_c, err = register_login(port2, "carol", "CarolPass1")
+        token_c, err = register_login(port2, data2, "carol", "CarolPass1")
         check("register+login carol", token_c is not None, err)
         status, body = req(port2, "POST", "/api/ai/daily-decision",
                            token=token_c, body={"input": "pick"})[:2]
@@ -2129,7 +2142,7 @@ def main():
             procs.append(p)
             pt = int(p.args[p.args.index("--port") + 1])
             check(f"{label} server starts", wait_for_server(pt))
-            tok, err = register_login(pt, "dave", "DavePass12")
+            tok, err = register_login(pt, data, "dave", "DavePass12")
             check(f"{label} login", tok is not None, err)
             status, body = req(pt, "POST", "/api/ai/daily-decision",
                                token=tok, body={"input": "will this fail?"})[:2]
@@ -2150,7 +2163,7 @@ def main():
         procs.append(p)
         pt = int(p.args[p.args.index("--port") + 1])
         check("slow server starts", wait_for_server(pt))
-        tok, err = register_login(pt, "erin", "ErinPass12")
+        tok, err = register_login(pt, data, "erin", "ErinPass12")
         check("slow login", tok is not None, err)
         status, body = req(pt, "POST", "/api/ai/daily-decision",
                            token=tok, body={"input": "too slow?"})[:2]
@@ -2174,7 +2187,7 @@ def main():
             procs.append(p)
             pt = int(p.args[p.args.index("--port") + 1])
             check(f"{label} server starts", wait_for_server(pt))
-            tok, err = register_login(pt, "dave", "DavePass12")
+            tok, err = register_login(pt, data, "dave", "DavePass12")
             check(f"{label} login", tok is not None, err)
             status, body = req(pt, "POST", "/api/ai/task-analyzer",
                                token=tok, body={"input": "analyse this"})[:2]
@@ -2194,7 +2207,7 @@ def main():
         procs.append(p)
         pt = int(p.args[p.args.index("--port") + 1])
         check("ta slow server starts", wait_for_server(pt))
-        tok, err = register_login(pt, "erin", "ErinPass12")
+        tok, err = register_login(pt, data, "erin", "ErinPass12")
         check("ta slow login", tok is not None, err)
         status, body = req(pt, "POST", "/api/ai/task-analyzer",
                            token=tok, body={"input": "too slow?"})[:2]
@@ -2220,7 +2233,7 @@ def main():
             procs.append(p)
             pt = int(p.args[p.args.index("--port") + 1])
             check(f"{label} server starts", wait_for_server(pt))
-            tok, err = register_login(pt, "dave", "DavePass12")
+            tok, err = register_login(pt, data, "dave", "DavePass12")
             check(f"{label} login", tok is not None, err)
             status, body = req(pt, "POST", "/api/ai/study-planner",
                                token=tok, body={"subjects": ["Maths"],
@@ -2241,7 +2254,7 @@ def main():
         procs.append(p)
         pt = int(p.args[p.args.index("--port") + 1])
         check("sp slow server starts", wait_for_server(pt))
-        tok, err = register_login(pt, "erin", "ErinPass12")
+        tok, err = register_login(pt, data, "erin", "ErinPass12")
         check("sp slow login", tok is not None, err)
         status, body = req(pt, "POST", "/api/ai/study-planner",
                            token=tok, body={"subjects": ["Maths"],
@@ -2269,7 +2282,7 @@ def main():
             procs.append(p)
             pt = int(p.args[p.args.index("--port") + 1])
             check(f"{label} server starts", wait_for_server(pt))
-            tok, err = register_login(pt, "dave", "DavePass12")
+            tok, err = register_login(pt, data, "dave", "DavePass12")
             check(f"{label} login", tok is not None, err)
             status, body = req(pt, "POST", "/api/ai/problem-solver",
                                token=tok, body={"problem": "will this fail?"})[:2]
@@ -2289,7 +2302,7 @@ def main():
         procs.append(p)
         pt = int(p.args[p.args.index("--port") + 1])
         check("ps slow server starts", wait_for_server(pt))
-        tok, err = register_login(pt, "erin", "ErinPass12")
+        tok, err = register_login(pt, data, "erin", "ErinPass12")
         check("ps slow login", tok is not None, err)
         status, body = req(pt, "POST", "/api/ai/problem-solver",
                            token=tok, body={"problem": "too slow?"})[:2]
@@ -2316,7 +2329,7 @@ def main():
             procs.append(p)
             pt = int(p.args[p.args.index("--port") + 1])
             check(f"{label} server starts", wait_for_server(pt))
-            tok, err = register_login(pt, "dave", "DavePass12")
+            tok, err = register_login(pt, data, "dave", "DavePass12")
             check(f"{label} login", tok is not None, err)
             status, body = req(pt, "POST", "/api/ai/habit",
                                token=tok, body={"habit": "Reading"})[:2]
@@ -2336,7 +2349,7 @@ def main():
         procs.append(p)
         pt = int(p.args[p.args.index("--port") + 1])
         check("habit slow server starts", wait_for_server(pt))
-        tok, err = register_login(pt, "erin", "ErinPass12")
+        tok, err = register_login(pt, data, "erin", "ErinPass12")
         check("habit slow login", tok is not None, err)
         status, body = req(pt, "POST", "/api/ai/habit",
                            token=tok, body={"habit": "Reading"})[:2]
@@ -2357,7 +2370,7 @@ def main():
         status, _ = req(port3, "POST", "/api/ai/daily-decision",
                         body={"input": "x"})[:2]
         check("no-key without login 401", status == 401, str(status))
-        tok, err = register_login(port3, "fran", "FranPass12")
+        tok, err = register_login(port3, data3, "fran", "FranPass12")
         check("no-key login", tok is not None, err)
         status, body = req(port3, "POST", "/api/ai/daily-decision",
                            token=tok, body={"input": "x"})[:2]
@@ -2393,7 +2406,7 @@ def main():
         check("python server starts", wait_for_server(port4))
         status, _ = req(port4, "GET", "/api/ai/health")[:2]
         check("python ai health without login 401", status == 401, str(status))
-        tok, err = register_login(port4, "gail", "GailPass12")
+        tok, err = register_login(port4, data4, "gail", "GailPass12", is_cpp=False)
         check("python login", tok is not None, err)
         status, body = req(port4, "GET", "/api/ai/health", token=tok)[:2]
         check("python ai health 501",
@@ -2436,7 +2449,7 @@ def main():
         procs.append(p5)
         port5 = int(p5.args[p5.args.index("--port") + 1])
         check("save-failure server starts", wait_for_server(port5))
-        tok5, err = register_login(port5, "heidi", "HeidiPass1")
+        tok5, err = register_login(port5, data5, "heidi", "HeidiPass1")
         check("save-failure login", tok5 is not None, err)
         status, body = req(port5, "POST", "/api/ai/problem-solver",
                            token=tok5, body={"problem": "before the failure"})[:2]
@@ -2466,7 +2479,7 @@ def main():
         procs.append(p6)
         port6 = int(p6.args[p6.args.index("--port") + 1])
         check("habit save-failure server starts", wait_for_server(port6))
-        tok6, err = register_login(port6, "heidi", "HeidiPass1")
+        tok6, err = register_login(port6, data6, "heidi", "HeidiPass1")
         check("habit save-failure login", tok6 is not None, err)
         status, body = req(port6, "POST", "/api/ai/habit",
                            token=tok6, body={"habit": "Reading"})[:2]
@@ -2496,7 +2509,7 @@ def main():
         procs.append(p7)
         port7 = int(p7.args[p7.args.index("--port") + 1])
         check("daily-decision save-failure server starts", wait_for_server(port7))
-        tok7, err = register_login(port7, "heidi", "HeidiPass1")
+        tok7, err = register_login(port7, data7, "heidi", "HeidiPass1")
         check("daily-decision save-failure login", tok7 is not None, err)
         status, body = req(port7, "POST", "/api/ai/daily-decision",
                            token=tok7, body={"input": "before the failure"})[:2]
@@ -2526,7 +2539,7 @@ def main():
         procs.append(p8)
         port8 = int(p8.args[p8.args.index("--port") + 1])
         check("task-analyzer save-failure server starts", wait_for_server(port8))
-        tok8, err = register_login(port8, "heidi", "HeidiPass1")
+        tok8, err = register_login(port8, data8, "heidi", "HeidiPass1")
         check("task-analyzer save-failure login", tok8 is not None, err)
         status, body = req(port8, "POST", "/api/ai/task-analyzer",
                            token=tok8, body={"description": "before the failure"})[:2]

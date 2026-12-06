@@ -692,6 +692,17 @@ class Handler(BaseHTTPRequestHandler):
                 SESSIONS.pop(auth[7:], None)
             return self.send_json(200, {"ok": True, "username": user})
 
+        # Gmail auth (2026-12-06): email verification and
+        # forgot-password live only in the C++ server (token
+        # storage, SMTP mailer). The Python server is a fallback
+        # for local demos; these endpoints answer 501 here, the
+        # same way /api/ai/* does below. They sit in the public
+        # section (before require_auth) because the C++ versions
+        # are unauthenticated by design.
+        if path in ("/api/auth/verify-email", "/api/auth/resend-verification",
+                    "/api/auth/forgot-password", "/api/auth/reset-password") and method == "POST":
+            return self.send_error_json(501, "Email verification requires the C++ server")
+
         # -- everything below needs a login ----------------------------
         user = self.require_auth()
         if not user:

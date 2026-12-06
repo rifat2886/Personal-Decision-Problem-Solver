@@ -90,7 +90,19 @@ inline bool g_enabled = false;
 
 inline const char* schemaSql() {
     return
-        "CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, password_hash TEXT, role TEXT NOT NULL CHECK (role IN ('ADMIN','USER')), email TEXT, google_sub TEXT, auth_provider TEXT NOT NULL DEFAULT 'password' CHECK (auth_provider IN ('password','google','both')), display_name TEXT);"
+        "CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, password_hash TEXT, role TEXT NOT NULL CHECK (role IN ('ADMIN','USER')), email TEXT, google_sub TEXT, auth_provider TEXT NOT NULL DEFAULT 'password' CHECK (auth_provider IN ('password','google','both')), display_name TEXT, email_verified INTEGER NOT NULL DEFAULT 0, email_verify_token_hash TEXT, email_verify_expires BIGINT NOT NULL DEFAULT 0, password_reset_token_hash TEXT, password_reset_expires BIGINT NOT NULL DEFAULT 0);"
+        // Gmail auth batch (2026-12-06): the five email columns
+        // above are part of CREATE TABLE for fresh databases, and
+        // are added here for databases created before this batch
+        // (e.g. the Neon production DB), so pgInit migrates them
+        // in place. Defaults keep every existing user working:
+        // verified=0 with no email still means grandfathered
+        // (see isEmailVerified in cpp_server.cpp).
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified INTEGER NOT NULL DEFAULT 0;"
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verify_token_hash TEXT;"
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verify_expires BIGINT NOT NULL DEFAULT 0;"
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_reset_token_hash TEXT;"
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_reset_expires BIGINT NOT NULL DEFAULT 0;"
         "CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users (email) WHERE email IS NOT NULL;"
         "CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_unique ON users (google_sub) WHERE google_sub IS NOT NULL;"
         "CREATE TABLE IF NOT EXISTS decisions (id SERIAL PRIMARY KEY, record_date TEXT NOT NULL, type TEXT NOT NULL, priority INTEGER NOT NULL, title TEXT NOT NULL, owner TEXT);"

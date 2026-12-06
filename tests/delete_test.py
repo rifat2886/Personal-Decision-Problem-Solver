@@ -25,6 +25,8 @@ import argparse, hashlib, json, os, shutil, subprocess, sys, threading, time
 import urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+from gmail_helper import mail_token, verify_user
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PASS = 0
 FAIL = 0
@@ -106,12 +108,19 @@ def login(base, user, pw):
     s, r = req(base, "POST", "/api/login", {"username": user, "password": pw})
     return r.get("token") if isinstance(r, dict) and s == 200 else None
 
-def delete_flow(base, tok, label, with_ai=True):
+def delete_flow(base, data_dir, tok, label, with_ai=True, is_cpp=False):
     """Create + delete a decision, a task (and an AI entry); verify
     the delete sticks across GET, repeat GET, restart + re-login."""
+    # Gmail batch (2026-12-06): registration takes an email and
+    # login stays blocked until the verification link is clicked
+    # (C++ server only; the Python server has no gate).
     s, r = req(base, "POST", "/api/register",
-               {"username": USER, "password": "D1234567", "confirm_password": "D1234567"})
+               {"username": USER, "password": "D1234567", "confirm_password": "D1234567",
+                "email": USER + "@example.com"})
     check(f"[{label}] register 201", s == 201)
+    if is_cpp:
+        ok, why = verify_user(base, data_dir, USER, USER + "@example.com")
+        check(f"[{label}] verify user ({why})", ok)
     tok = login(base, USER, "D1234567")
     check(f"[{label}] login token", bool(tok))
     if not tok:
@@ -148,7 +157,11 @@ def delete_flow(base, tok, label, with_ai=True):
     check(f"[{label}] DELETE missing transaction -> 404 (got {s})", s == 404)
     # Cross-user: a second user's transaction must be untouchable.
     user2 = USER + "b"
-    req(base, "POST", "/api/register", {"username": user2, "password": "D1234567", "confirm_password": "D1234567"})
+    req(base, "POST", "/api/register", {"username": user2, "password": "D1234567", "confirm_password": "D1234567",
+                                        "email": user2 + "@example.com"})
+    if is_cpp:
+        ok, why = verify_user(base, data_dir, user2, user2 + "@example.com")
+        check(f"[{label}] verify second user ({why})", ok)
     tok2 = login(base, user2, "D1234567")
     req(base, "POST", "/api/transactions", {"date": "2026-11-15", "type": "expense", "category": "VictimTx", "amount": 50, "note": "Victim"}, tok2)
     s, txs2 = req(base, "GET", "/api/transactions", token=tok2)
@@ -271,10 +284,19 @@ def ui_flow(port, data_dir):
             pg.goto(base + "/")
             pg.click("button[data-section='auth']")
             pg.fill("#regUser", "deluser")
+            pg.fill("#regEmail", "deluser@example.com")
             pg.fill("#regPass", "D1234567")
             pg.fill("#regPassConfirm", "D1234567")
             pg.click("#regBtn")
             pg.wait_for_function("document.querySelector('#regMsg').textContent.includes('Registered')", timeout=15000)
+            # Gmail batch (2026-12-06): login is blocked until the
+            # verification link is clicked — follow the link from
+            # the mail log (log mode), exactly as a user would
+            # from their inbox.
+            vtoken = mail_token(data_dir, "deluser@example.com", "Verify your email", "verify")
+            assert vtoken, "no verification mail for deluser"
+            pg.goto(base + f"/?verify={vtoken}&user=deluser")
+            pg.wait_for_function("document.querySelector('#verifyMsg').textContent.includes('verified')", timeout=15000)
             pg.fill("#loginUser", "deluser")
             pg.fill("#loginPass", "D1234567")
             pg.click("#loginBtn")
@@ -373,7 +395,7 @@ def main():
     proc = start_server(["./cpp_server"], 8270, d, ai_env)
     try:
         assert wait_up(f"http://127.0.0.1:8270", proc), "C++ txt server did not start"
-        delete_flow("http://127.0.0.1:8270", None, "cpp-txt", with_ai=True)
+        delete_flow("http://127.0.0.1:8270", d, None, "cpp-txt", with_ai=True, is_cpp=True)
     finally:
         stop_server(proc)
     restart_check("http://127.0.0.1:8270", ["./cpp_server"], 8270, d, ai_env, "cpp-txt")
@@ -385,7 +407,7 @@ def main():
     proc = start_server(["python3", "dashboard/server.py"], 8271, d)
     try:
         assert wait_up(f"http://127.0.0.1:8271", proc), "Python server did not start"
-        delete_flow("http://127.0.0.1:8271", None, "py-txt", with_ai=False)
+        delete_flow("http://127.0.0.1:8271", d, None, "py-txt", with_ai=False, is_cpp=False)
     finally:
         stop_server(proc)
     restart_check("http://127.0.0.1:8271", ["python3", "dashboard/server.py"], 8271, d, None, "py-txt", with_ai=False)
@@ -398,7 +420,7 @@ def main():
     proc = start_server(["./cpp_server"], 8272, d, pg_env)
     try:
         assert wait_up(f"http://127.0.0.1:8272", proc), "C++ pg server did not start"
-        delete_flow("http://127.0.0.1:8272", None, "cpp-pg", with_ai=True)
+        delete_flow("http://127.0.0.1:8272", d, None, "cpp-pg", with_ai=True, is_cpp=True)
     finally:
         stop_server(proc)
     restart_check("http://127.0.0.1:8272", ["./cpp_server"], 8272, d, pg_env, "cpp-pg")

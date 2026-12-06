@@ -362,7 +362,14 @@ async function api(path, options) {
       forceLogoutToLogin("Session expired. Please log in again.");
       throw new Error("Session expired. Please log in again.");
     }
-    throw new Error(data.error || ("Request failed: " + res.status));
+    // Gmail auth batch (2026-12-06): keep the machine-readable
+    // "code" (e.g. "email_not_verified" from the login gate) and
+    // the HTTP status on the error, so callers can branch on
+    // them instead of string-matching the message.
+    const err = new Error(data.error || ("Request failed: " + res.status));
+    err.status = res.status;
+    if (data.code) err.code = data.code;
+    throw err;
   }
   return data;
 }
@@ -499,6 +506,11 @@ el("loginBtn").addEventListener("click", async () => {
     showSection("overview");
   } catch (e) {
     showMsg("loginMsg", e.message, false);
+    // Gmail auth batch (2026-12-06): the server blocks login
+    // until the email is verified (403, code
+    // "email_not_verified"). Show the resend box so the user
+    // can ask for a fresh verification mail without guessing.
+    if (e.code === "email_not_verified" && el("resendBox")) el("resendBox").style.display = "";
     // A failed login shakes the login card — the error cannot be missed.
     replayAnim(el("loginBtn").closest(".card"), "animate__shakeX", 500);
   } finally {
@@ -520,10 +532,15 @@ el("regBtn").addEventListener("click", async () => {
     // Confirm password (auth fix, 2026-11-09): a typo at registration
     // used to lock the account with no recovery, so the form asks
     // twice and the server rejects a mismatch (400).
+    // Gmail auth batch (2026-12-06): registration takes an email;
+    // the server mails a verification link and login stays
+    // blocked until it is clicked, so say so in the success
+    // message instead of "Please log in".
     const data = await api("/api/register", { method: "POST", body: JSON.stringify({
-      username: el("regUser").value.trim(), password: el("regPass").value,
+      username: el("regUser").value.trim(), email: el("regEmail").value.trim(),
+      password: el("regPass").value,
       confirm_password: el("regPassConfirm").value }) });
-    showMsg("regMsg", "Registered as " + data.username + " (" + data.role + "). Please log in.", true);
+    showMsg("regMsg", "Registered as " + data.username + " (" + data.role + "). We sent a verification link to " + data.email + " — click it, then log in.", true);
   } catch (e) {
     showMsg("regMsg", e.message, false);
     replayAnim(el("regBtn").closest(".card"), "animate__shakeX", 500);
@@ -531,6 +548,101 @@ el("regBtn").addEventListener("click", async () => {
     setBtnLoading(btn, false);
   }
 });
+
+// -- Gmail auth: verify / forgot / reset (2026-12-06) -------------
+// Email verification, forgot password and the reset form. The
+// server always answers the forgot-password call with success,
+// whether or not the email belongs to an account, so the message
+// here never says which one it was.
+el("forgotLink").addEventListener("click", e => {
+  e.preventDefault();
+  const box = el("forgotBox");
+  if (box) box.style.display = box.style.display === "none" ? "" : "none";
+});
+el("forgotBtn").addEventListener("click", async () => {
+  const btn = el("forgotBtn");
+  setBtnLoading(btn, true, "Sending…");
+  try {
+    await api("/api/auth/forgot-password", { method: "POST", body: JSON.stringify({
+      email: el("forgotEmail").value.trim() }) });
+    showMsg("forgotMsg", "If an account uses that email, a reset link is on its way. The link works for 60 minutes.", true);
+  } catch (e) {
+    showMsg("forgotMsg", e.message, false);
+  } finally {
+    setBtnLoading(btn, false);
+  }
+});
+el("resendBtn").addEventListener("click", async () => {
+  const btn = el("resendBtn");
+  setBtnLoading(btn, true, "Sending…");
+  try {
+    await api("/api/auth/resend-verification", { method: "POST", body: JSON.stringify({
+      username: el("loginUser").value.trim() }) });
+    showMsg("resendMsg", "A new verification link is on its way. Check your inbox (and the spam folder).", true);
+  } catch (e) {
+    showMsg("resendMsg", e.message, false);
+  } finally {
+    setBtnLoading(btn, false);
+  }
+});
+// The reset link lands here as /?reset=<token>&email=<email>.
+// The token and email are kept in these two variables until the
+// user submits the new password; they never go into the page.
+let resetToken = "", resetEmail = "";
+el("resetBtn").addEventListener("click", async () => {
+  if (el("resetPass").value !== el("resetPassConfirm").value) {
+    showMsg("resetMsg", "Passwords do not match.", false);
+    replayAnim(el("resetBtn").closest(".card"), "animate__shakeX", 500);
+    return;
+  }
+  const btn = el("resetBtn");
+  setBtnLoading(btn, true, "Resetting…");
+  try {
+    await api("/api/auth/reset-password", { method: "POST", body: JSON.stringify({
+      email: resetEmail, token: resetToken,
+      new_password: el("resetPass").value,
+      confirm_password: el("resetPassConfirm").value }) });
+    el("resetCard").style.display = "none";
+    showMsg("loginMsg", "Password reset. You can log in now.", true);
+    showSection("auth");
+  } catch (e) {
+    showMsg("resetMsg", e.message, false);
+    replayAnim(el("resetBtn").closest(".card"), "animate__shakeX", 500);
+  } finally {
+    setBtnLoading(btn, false);
+  }
+});
+// Mail links land on the dashboard: /?verify=<token>&user=<name>
+// verifies the email at once; /?reset=<token>&email=<email>
+// opens the reset card. The query is cleared from the address
+// bar afterwards so a shared screenshot never leaks a token.
+// Gmail batch (2026-12-06): verify/reset links from a mail land
+// on the auth section. This runs from the init block BELOW (after
+// showSection("landing")), NOT at parse time — the init block's
+// showSection("landing") would otherwise hide the auth section
+// again and the verify message + login form would sit on a
+// hidden section. Returns true when a link was handled, so init
+// can skip the stored-token auto-overview in that case.
+function handleAuthLinks() {
+  const q = new URLSearchParams(window.location.search);
+  const verifyToken = q.get("verify") || "", verifyUser = q.get("user") || "";
+  const resetTok = q.get("reset") || "", resetMail = q.get("email") || "";
+  if (!verifyToken && !resetTok) return false;
+  if (verifyToken && verifyUser) {
+    api("/api/auth/verify-email", { method: "POST", body: JSON.stringify({
+      username: verifyUser, token: verifyToken }) })
+      .then(() => showMsg("verifyMsg", "Your email is verified — welcome! You can log in now.", true))
+      .catch(e => showMsg("verifyMsg", e.message, false));
+    showSection("auth");
+  }
+  if (resetTok && resetMail) {
+    resetToken = resetTok; resetEmail = resetMail;
+    el("resetCard").style.display = "";
+    showSection("auth");
+  }
+  window.history.replaceState(null, "", window.location.pathname);
+  return true;
+}
 
 // -- Google Sign-In (Phase 3) -------------------------------------
 // The Google Identity Services script (loaded async in index.html)
@@ -2576,7 +2688,8 @@ setAuthState(false, "");
 showSection("landing");
 checkBackend();
 initGoogleSignIn();
-if (storedToken && storedUser) {
+const authLinkHandled = handleAuthLinks();
+if (storedToken && storedUser && !authLinkHandled) {
   api("/api/me").then(me => {
     username = me.username;
     sessionStorage.setItem("pdps_user", me.username);

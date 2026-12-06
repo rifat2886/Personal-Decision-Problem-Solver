@@ -14,11 +14,15 @@ Usage:
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
+
+from gmail_helper import verify_user
 
 PASS = 0
 FAIL = 0
@@ -58,10 +62,17 @@ def req(port, method, path, token=None, body=None):
         return 0, {"error": str(e)}
 
 
-def register_login(port, username, password):
+def register_login(port, data_dir, username, password):
+    # Gmail batch (2026-12-06): registration takes an email and
+    # login stays blocked until the verification link is clicked
+    # — verify from the mail log (log mode) first.
     s, b = req(port, "POST", "/api/register",
-               body={"username": username, "password": password})
+               body={"username": username, "password": password,
+                     "email": f"{username}@example.com"})
     assert s in (200, 201), (username, b)
+    ok, why = verify_user(f"http://127.0.0.1:{port}", data_dir,
+                          username, f"{username}@example.com")
+    assert ok, why
     s, b = req(port, "POST", "/api/login",
                body={"username": username, "password": password})
     assert s == 200, (username, b)
@@ -92,7 +103,12 @@ def main():
     conn.close()
 
     env = dict(os.environ, DATABASE_URL=args.database_url)
-    proc = subprocess.Popen(args.server_cmd.split() + ["--port", str(args.port)],
+    # Gmail batch (2026-12-06): the server writes mail_log.txt
+    # (log mode) into its data dir, so the pg server gets a temp
+    # data dir instead of the repo root.
+    tmp = tempfile.mkdtemp(prefix="pdps-pg-backup-test-")
+    proc = subprocess.Popen(args.server_cmd.split() + ["--port", str(args.port),
+                                                       "--data-dir", tmp],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             env=env)
     try:
@@ -101,8 +117,8 @@ def main():
             if s != 0:
                 break
             time.sleep(0.2)
-        alice = register_login(args.port, "alice", "Alice12345")
-        bob = register_login(args.port, "bob", "Bob12345")
+        alice = register_login(args.port, tmp, "alice", "Alice12345")
+        bob = register_login(args.port, tmp, "bob", "Bob12345")
         for tok, title in ((alice, "AliceDecision"), (bob, "BobDecision")):
             s, b = req(args.port, "POST", "/api/decisions", token=tok,
                        body={"date": "2026-11-05", "type": "Daily",
@@ -140,6 +156,7 @@ def main():
             proc.wait(timeout=5)
         except Exception:
             proc.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
     print(f"pg_backup_test: {PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 
