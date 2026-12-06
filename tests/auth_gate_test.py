@@ -23,6 +23,9 @@ Usage:
     python3 tests/auth_gate_test.py --server ./cpp_server --port 8150
 """
 import argparse, os, shutil, subprocess, sys, tempfile, time
+
+from gmail_helper import mail_count, mail_token
+
 PASS = FAIL = 0
 def check(name, cond, detail=""):
     global PASS, FAIL
@@ -115,9 +118,32 @@ def main():
             status = page.evaluate("fetch('/api/ai/history').then(r => r.status)")
             check("no-login /api/ai/history 401", status == 401, str(status))
             # 2. Register + login (first user = ADMIN, Alice)
+            # Gmail batch (2026-12-06): the register form has an
+            # email field; registration without it is rejected;
+            # login stays blocked (with a resend box) until the
+            # verification link from the mail is clicked.
             page.click("button[data-section='auth']")
+            check("register form has email field", page.is_visible("#regEmail"))
             page.fill("#regUser", "alice"); page.fill("#regPass", "Alice1234"); page.fill("#regPassConfirm", "Alice1234"); page.click("#regBtn")
+            page.wait_for_function("document.getElementById('regMsg').textContent.includes('Email is required')", timeout=10000)
+            check("register without email shows error", "Email is required" in page.evaluate("document.getElementById('regMsg').textContent"))
+            page.fill("#regEmail", "alice@example.com"); page.click("#regBtn")
             page.wait_for_function("document.getElementById('regMsg').textContent.includes('Registered')", timeout=10000)
+            check("register with email shows verification hint", "verification link" in page.evaluate("document.getElementById('regMsg').textContent"))
+            page.fill("#loginUser", "alice"); page.fill("#loginPass", "Alice1234"); page.click("#loginBtn")
+            page.wait_for_function("document.getElementById('loginMsg').textContent.includes('verify your email')", timeout=10000)
+            check("login blocked until verified", "verify your email" in page.evaluate("document.getElementById('loginMsg').textContent"))
+            check("blocked login shows resend box", page.is_visible("#resendBox"))
+            before = mail_count(tmp, "alice@example.com", "Verify your email")
+            page.click("#resendBtn")
+            page.wait_for_function("document.getElementById('resendMsg').textContent.includes('verification link')", timeout=10000)
+            check("resend sends a new verification mail",
+                  mail_count(tmp, "alice@example.com", "Verify your email") == before + 1)
+            vtoken = mail_token(tmp, "alice@example.com", "Verify your email", "verify")
+            check("verification mail has a link", bool(vtoken))
+            page.goto(base + f"/?verify={vtoken}&user=alice", timeout=15000)
+            page.wait_for_function("document.getElementById('verifyMsg').textContent.includes('verified')", timeout=10000)
+            check("verify link verifies the email", "verified" in page.evaluate("document.getElementById('verifyMsg').textContent"))
             page.fill("#loginUser", "alice"); page.fill("#loginPass", "Alice1234"); page.click("#loginBtn")
             page.wait_for_function("document.querySelector('section.active')?.id === 'overview'", timeout=10000)
             check("after-login active is overview", active_section(page) == "overview")
@@ -193,10 +219,44 @@ def main():
             check("after-logout /api/ai/habit 401", status == 401, str(status))
             status = page.evaluate("fetch('/api/ai/history').then(r => r.status)")
             check("after-logout /api/ai/history 401", status == 401, str(status))
+            # 3b. Forgot password (Gmail batch 2026-12-06): the
+            # link shows the forgot form; an unknown email gets
+            # the SAME generic message (no enumeration); a known
+            # email mails a reset link; the link resets the
+            # password and the new password logs in.
+            page.click("button[data-section='auth']")
+            page.wait_for_timeout(300)
+            check("forgot link visible on login", page.is_visible("#forgotLink"))
+            page.click("#forgotLink")
+            page.wait_for_timeout(300)
+            check("forgot link opens the forgot form", page.is_visible("#forgotBox"))
+            page.fill("#forgotEmail", "nobody@example.com"); page.click("#forgotBtn")
+            page.wait_for_function("document.getElementById('forgotMsg').textContent.includes('reset link is on its way')", timeout=10000)
+            unknown_msg = page.evaluate("document.getElementById('forgotMsg').textContent")
+            page.fill("#forgotEmail", "alice@example.com"); page.click("#forgotBtn")
+            page.wait_for_function("document.getElementById('forgotMsg').textContent.includes('reset link is on its way')", timeout=10000)
+            check("forgot unknown and known get the same message",
+                  page.evaluate("document.getElementById('forgotMsg').textContent") == unknown_msg)
+            rtoken = mail_token(tmp, "alice@example.com", "Reset your password", "reset")
+            check("forgot mails a reset link", bool(rtoken))
+            page.goto(base + f"/?reset={rtoken}&email=alice%40example.com", timeout=15000)
+            page.wait_for_function("document.getElementById('resetCard').style.display !== 'none'", timeout=10000)
+            check("reset link opens the reset form", page.is_visible("#resetCard"))
+            page.fill("#resetPass", "AliceNew99"); page.fill("#resetPassConfirm", "AliceNew99"); page.click("#resetBtn")
+            page.wait_for_function("document.getElementById('loginMsg').textContent.includes('Password reset')", timeout=10000)
+            check("reset via link works", "Password reset" in page.evaluate("document.getElementById('loginMsg').textContent"))
+            page.fill("#loginUser", "alice"); page.fill("#loginPass", "AliceNew99"); page.click("#loginBtn")
+            page.wait_for_function("document.querySelector('section.active')?.id === 'overview'", timeout=10000)
+            check("login with the new password works", active_section(page) == "overview")
+            page.click("#logoutBtn"); page.wait_for_timeout(500)
             # 6. Cross-user: Bob must not see Alice's task
             page.click("button[data-section='auth']")
-            page.fill("#regUser", "bob"); page.fill("#regPass", "Bob12345"); page.fill("#regPassConfirm", "Bob12345"); page.click("#regBtn")
+            page.fill("#regUser", "bob"); page.fill("#regPass", "Bob12345"); page.fill("#regPassConfirm", "Bob12345"); page.fill("#regEmail", "bob@example.com"); page.click("#regBtn")
             page.wait_for_function("document.getElementById('regMsg').textContent.includes('Registered')", timeout=10000)
+            btoken = mail_token(tmp, "bob@example.com", "Verify your email", "verify")
+            check("bob verification mail has a link", bool(btoken))
+            page.goto(base + f"/?verify={btoken}&user=bob", timeout=15000)
+            page.wait_for_function("document.getElementById('verifyMsg').textContent.includes('verified')", timeout=10000)
             page.fill("#loginUser", "bob"); page.fill("#loginPass", "Bob12345"); page.click("#loginBtn")
             page.wait_for_function("document.querySelector('section.active')?.id === 'overview'", timeout=10000)
             page.click("button[data-section='tasks']"); page.wait_for_timeout(1000)

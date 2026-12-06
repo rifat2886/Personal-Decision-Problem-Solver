@@ -41,6 +41,8 @@ import time
 import urllib.error
 import urllib.request
 
+from gmail_helper import verify_user
+
 PASS = 0
 FAIL = 0
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -348,8 +350,14 @@ def main():
         status, _, _ = req(args.port, "GET", "/api/ai/health")
         check("ai health without login 401", status == 401, str(status))
         status, body = req(args.port, "POST", "/api/register",
-                           body={"username": "aiuser", "password": "AiPass123"})[:2]
+                           body={"username": "aiuser", "password": "AiPass123",
+                                 "email": "aiuser@example.com"})[:2]
         check("register aiuser", status == 201, str(body))
+        # Gmail batch (2026-12-06): login is blocked until the
+        # verification link is clicked — verify from the mail log.
+        ok, why = verify_user(f"http://127.0.0.1:{args.port}", data1,
+                              "aiuser", "aiuser@example.com")
+        check("verify aiuser", ok, why)
         status, body = req(args.port, "POST", "/api/login",
                            body={"username": "aiuser", "password": "AiPass123"})[:2]
         check("login aiuser", status == 200 and "token" in body, str(body))
@@ -375,8 +383,12 @@ def main():
         procs.append(p2)
         check("server without key starts", wait_for_server(args.port2))
         status, body = req(args.port2, "POST", "/api/register",
-                           body={"username": "nokey", "password": "NoKey1234"})[:2]
+                           body={"username": "nokey", "password": "NoKey1234",
+                                 "email": "nokey@example.com"})[:2]
         check("register nokey", status == 201, str(body))
+        ok, why = verify_user(f"http://127.0.0.1:{args.port2}", data2,
+                              "nokey", "nokey@example.com")
+        check("verify nokey", ok, why)
         status, body = req(args.port2, "POST", "/api/login",
                            body={"username": "nokey", "password": "NoKey1234"})[:2]
         check("login nokey", status == 200 and "token" in body, str(body))

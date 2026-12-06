@@ -23,7 +23,15 @@ CREATE TABLE IF NOT EXISTS users (
     email         TEXT,
     google_sub    TEXT,
     auth_provider TEXT NOT NULL DEFAULT 'password' CHECK (auth_provider IN ('password', 'google', 'both')),
-    display_name  TEXT
+    display_name  TEXT,
+    -- Gmail auth batch (2026-12-06): email verification + forgot
+    -- password. Token hashes are SHA-256 hex (tokens themselves
+    -- are never stored); expiries are unix epoch seconds.
+    email_verified            INTEGER NOT NULL DEFAULT 0,
+    email_verify_token_hash   TEXT,
+    email_verify_expires      BIGINT NOT NULL DEFAULT 0,
+    password_reset_token_hash TEXT,
+    password_reset_expires    BIGINT NOT NULL DEFAULT 0
 );
 
 -- Google Sign-In (Phase 3): partial unique indexes — uniqueness is

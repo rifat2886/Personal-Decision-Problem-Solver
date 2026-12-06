@@ -137,8 +137,12 @@ def drop_tables(url):
     conn.close()
 
 def register(base, user, pw="F1234567"):
+    # Gmail batch (2026-12-06): registration takes an email; the
+    # Python server ignores the extra field. No login follows in
+    # these sections, so no verification step is needed here.
     return req(base, "POST", "/api/register",
-               {"username": user, "password": pw, "confirm_password": pw})
+               {"username": user, "password": pw, "confirm_password": pw,
+                "email": f"{user}@example.com"})
 
 def users_txt_as_dir(data_dir):
     """Replace users.txt by a directory: unreadable for every user,

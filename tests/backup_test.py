@@ -36,6 +36,8 @@ import time
 import urllib.error
 import urllib.request
 
+from gmail_helper import verify_user
+
 PASS = 0
 FAIL = 0
 
@@ -74,10 +76,19 @@ def req(port, method, path, token=None, body=None):
         return 0, {"error": str(e)}
 
 
-def register_login(port, username, password):
+def register_login(port, data_dir, username, password, is_cpp=False):
+    # Gmail batch (2026-12-06): registration takes an email and
+    # login stays blocked until the verification link is clicked.
+    # On the C++ server verify from the mail log (log mode); the
+    # Python server has no mailer or gate, so it logs in directly.
     status, body = req(port, "POST", "/api/register",
-                       body={"username": username, "password": password})
+                       body={"username": username, "password": password,
+                             "email": f"{username}@example.com"})
     assert status in (200, 201), (username, body)
+    if is_cpp:
+        ok, why = verify_user(f"http://127.0.0.1:{port}", data_dir,
+                              username, f"{username}@example.com")
+        assert ok, why
     status, body = req(port, "POST", "/api/login",
                        body={"username": username, "password": password})
     assert status == 200, (username, body)
@@ -117,9 +128,10 @@ def main():
             if status != 0:
                 break
             time.sleep(0.2)
-        alice = register_login(args.port, "alice", "Alice12345")
-        bob = register_login(args.port, "bob", "Bob12345")
-        carol = register_login(args.port, "carol", "Carol12345")
+        is_cpp = "server.py" not in args.server_cmd
+        alice = register_login(args.port, tmp, "alice", "Alice12345", is_cpp)
+        bob = register_login(args.port, tmp, "bob", "Bob12345", is_cpp)
+        carol = register_login(args.port, tmp, "carol", "Carol12345", is_cpp)
 
         # --- The exact 2026-11-05 failure scenario, now fixed ---
         add_decision(args.port, alice, "AliceDecision")

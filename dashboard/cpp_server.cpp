@@ -114,6 +114,7 @@
 #include "../password_hash.h"
 #include "gemini_client.h"
 #include "google_auth.h"
+#include "mailer.h"
 #include "pg_store.h"
 
 using namespace std;
@@ -152,6 +153,24 @@ static mutex g_loginFailMutex;
 struct RateInfo { int count = 0; long long windowStart = 0; };
 static map<string, RateInfo> g_googleFails;
 static mutex g_googleFailMutex;
+// Gmail auth batch (2026-12-06): generic rate limiter for the
+// unauthenticated email endpoints (verify / resend / forgot /
+// reset). Keys are "kind:scope:value", e.g. "forgot:email:a@b.c"
+// or "forgot:ip:1.2.3.4". Each key gets `limit` attempts per
+// `windowSecs` seconds, then 429. The per-identity limit (5/hour)
+// stops one account's inbox being hammered; the per-IP limit
+// (20/hour) stops one address sweeping many accounts.
+static map<string, RateInfo> g_authRate;
+static mutex g_authRateMutex;
+static bool authRateLimited(const string& key, long long limit, long long windowSecs) {
+    lock_guard<mutex> lk(g_authRateMutex);
+    long long now = (long long)time(nullptr);
+    auto& b = g_authRate[key];
+    if (b.windowStart == 0 || now - b.windowStart > windowSecs) { b.count = 0; b.windowStart = now; }
+    if (b.count >= limit) return true;
+    b.count++;
+    return false;
+}
 static atomic<unsigned long long> g_tokenCounter{0};
 
 static string joinPath(const string& dir, const string& name) {
@@ -1065,6 +1084,179 @@ static bool saveGoogleLinksTxt(const map<string, GoogleUser>& users) {
     return writeLines(joinPath(g_dataDir, "google_links.txt"), linkLines);
 }
 
+// ---------------------------------------------------------------- Gmail auth
+// (2026-12-06, Tarunno-style): email verification on registration,
+// forgot-password reset links, and the mail triggers (task completed,
+// welcome). One AuthRecord per user holds the email, the verified
+// flag, and the single-use token hashes with expiry times.
+//
+// Postgres: five columns on users (email_verified, token hashes,
+// expiries) — see pg_store.h schemaSql() and dashboard/schema.sql.
+// Txt: auth_tokens.txt holds one pipe line per user, mirroring
+// google_links.txt, so users.txt keeps its "username hash ROLE"
+// format and the console app keeps reading it unchanged:
+//   username|email|verified|verify_token_hash|verify_expires|reset_token_hash|reset_expires
+// verified is 0/1, expiries are unix epoch seconds (0 = no token).
+// Tokens themselves are never stored: only their SHA-256 hex.
+struct AuthRecord {
+    string username, email;
+    bool verified = false;
+    string verifyTokenHash; long long verifyExpires = 0;
+    string resetTokenHash; long long resetExpires = 0;
+};
+static bool loadAuthRecords(map<string, AuthRecord>& recs, string& err) {
+    // Same tri-state contract as loadUsers (C1/C2): false + err
+    // when the store cannot be read, so callers fail closed.
+    recs.clear();
+    if (pgMode()) {
+        vector<pgstore::Row> rows;
+        if (!pgstore::pgQuery("SELECT username, email, email_verified, email_verify_token_hash, email_verify_expires, password_reset_token_hash, password_reset_expires FROM users ORDER BY username", {}, rows, err))
+            return false;
+        for (auto& r : rows) {
+            AuthRecord rec;
+            rec.username = r[0].text;
+            rec.email = r[1].isNull ? "" : r[1].text;
+            rec.verified = r[2].text == "1" || r[2].text == "t" || r[2].text == "true";
+            rec.verifyTokenHash = r[3].isNull ? "" : r[3].text;
+            try { rec.verifyExpires = r[4].isNull ? 0 : stoll(r[4].text); } catch (...) { rec.verifyExpires = 0; }
+            rec.resetTokenHash = r[5].isNull ? "" : r[5].text;
+            try { rec.resetExpires = r[6].isNull ? 0 : stoll(r[6].text); } catch (...) { rec.resetExpires = 0; }
+            recs[rec.username] = rec;
+        }
+        return true;
+    }
+    string path = joinPath(g_dataDir, "auth_tokens.txt");
+    if (!fileExists(path)) return true;
+    ifstream in(path);
+    if (!in) { err = "Could not read auth_tokens.txt."; return false; }
+    string line;
+    while (getline(in, line)) {
+        if (trimStr(line).empty()) continue;
+        auto parts = splitPipe(line);
+        if (parts.size() < 7) continue;
+        AuthRecord rec;
+        rec.username = parts[0]; rec.email = parts[1];
+        rec.verified = parts[2] == "1";
+        rec.verifyTokenHash = parts[3];
+        try { rec.verifyExpires = stoll(parts[4]); } catch (...) { rec.verifyExpires = 0; }
+        rec.resetTokenHash = parts[5];
+        try { rec.resetExpires = stoll(parts[6]); } catch (...) { rec.resetExpires = 0; }
+        recs[rec.username] = rec;
+    }
+    if (in.bad()) { err = "Could not read auth_tokens.txt."; return false; }
+    return true;
+}
+static bool saveAuthRecord(const AuthRecord& rec) {
+    if (pgMode()) {
+        string err;
+        return pgstore::pgExec("UPDATE users SET email = $1, email_verified = $2, email_verify_token_hash = $3, email_verify_expires = $4, password_reset_token_hash = $5, password_reset_expires = $6 WHERE username = $7",
+                               {rec.email, rec.verified ? "1" : "0",
+                                rec.verifyTokenHash, to_string(rec.verifyExpires),
+                                rec.resetTokenHash, to_string(rec.resetExpires), rec.username}, err);
+    }
+    // Txt: rewrite auth_tokens.txt from a fresh load. Callers must
+    // not hold the users.txt lock here; this takes its own lock.
+    FileLock lock("auth_tokens.txt");
+    map<string, AuthRecord> recs; string err;
+    if (!loadAuthRecords(recs, err)) return false;
+    recs[rec.username] = rec;
+    vector<string> lines;
+    for (auto& kv : recs) {
+        const AuthRecord& r = kv.second;
+        lines.push_back(sanitize(r.username) + "|" + sanitize(r.email) + "|" + (r.verified ? "1" : "0") + "|" +
+                        r.verifyTokenHash + "|" + to_string(r.verifyExpires) + "|" +
+                        r.resetTokenHash + "|" + to_string(r.resetExpires));
+    }
+    return writeLines(joinPath(g_dataDir, "auth_tokens.txt"), lines);
+}
+// Rewrite one user's password hash (forgot-password reset). Same
+// store rules as the login hash upgrade: pg is one UPDATE, txt
+// rewrites users.txt from a fresh load under its lock, keeping the
+// Google-only "username! ROLE" form untouched.
+static bool setPasswordHash(const string& username, const string& hash) {
+    if (pgMode()) {
+        string err;
+        return pgstore::pgExec("UPDATE users SET password_hash = $1 WHERE username = $2", {hash, username}, err);
+    }
+    FileLock lock("users.txt");
+    map<string, pair<string, string>> users; string err;
+    if (!loadUsers(users, err)) return false;
+    auto it = users.find(username);
+    if (it == users.end()) return false;
+    it->second.first = hash;
+    vector<string> lines;
+    for (auto& kv : users) {
+        if (kv.second.first == "!") lines.push_back(kv.first + "! " + kv.second.second);
+        else lines.push_back(kv.first + " " + kv.second.first + " " + kv.second.second);
+    }
+    return writeLines(joinPath(g_dataDir, "users.txt"), lines);
+}
+// Pragmatic email check (the verification mail itself is the real
+// proof): one '@', non-empty parts, a dot in the domain, no
+// spaces, control characters, quotes, or '|' (txt safety).
+static bool validEmail(const string& email) {
+    if (email.size() < 3 || email.size() > 254) return false;
+    size_t at = email.find('@');
+    if (at == string::npos || at == 0 || at + 1 >= email.size()) return false;
+    if (email.find('@', at + 1) != string::npos) return false;
+    if (email.substr(at + 1).find('.') == string::npos) return false;
+    for (unsigned char c : email) {
+        if (c <= ' ' || c == '|' || c == '"' || c == '\'' || c == '<' || c == '>' || c == '(' || c == ')' || c == ',' || c == ';' || c == ':' || c == '[' || c == ']' || c == '\\') return false;
+    }
+    return true;
+}
+static string lowerEmail(const string& email) {
+    string out = email;
+    for (char& c : out) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return out;
+}
+// 32 random bytes (OS CSPRNG via random_device, same source as
+// makeToken) hex-encoded: 64 chars, 256 bits, unguessable. Only
+// the SHA-256 hash is ever stored (see sha256Hex).
+static string makeAuthToken() {
+    unsigned char bytes[32];
+    static random_device rd;
+    for (auto& b : bytes) b = (unsigned char)(rd() & 0xff);
+    static const char* hex = "0123456789abcdef";
+    string out; out.reserve(64);
+    for (auto b : bytes) { out += hex[(b >> 4) & 0xF]; out += hex[b & 0xF]; }
+    return out;
+}
+static string sha256Hex(const string& s) {
+    auto digest = pdps_hash::sha256(reinterpret_cast<const unsigned char*>(s.data()), s.size());
+    static const char* hex = "0123456789abcdef";
+    string out; out.reserve(digest.size() * 2);
+    for (auto b : digest) { out += hex[(b >> 4) & 0xF]; out += hex[b & 0xF]; }
+    return out;
+}
+// The login gate. A Google-linked account is verified by
+// definition (the ID token carries email_verified). Otherwise
+// the auth record decides: an account with no email on file
+// predates email registration — such legacy accounts,
+// including the first user Rifat2886 (ADMIN), are grandfathered
+// as verified and are never locked out by the gate. A password
+// account that registered with an email must have the verified
+// flag set (the record is created at registration, so a missing
+// record in txt mode can only be a legacy account).
+static bool isEmailVerified(const GoogleUser& u, const map<string, AuthRecord>& recs) {
+    if (u.hasGoogle()) return true;
+    auto it = recs.find(u.username);
+    if (it == recs.end()) return true;
+    if (it->second.email.empty()) return true;
+    return it->second.verified;
+}
+// Find a username by email address (lowercased on both sides).
+// Auth records hold password users' emails; Google users hold
+// Google-linked emails. Returns "" when nobody has that email.
+static string findUsernameByEmail(const string& email,
+                                  const map<string, GoogleUser>& users,
+                                  const map<string, AuthRecord>& recs) {
+    string want = lowerEmail(email);
+    for (auto& kv : recs) if (!kv.second.email.empty() && lowerEmail(kv.second.email) == want) return kv.first;
+    for (auto& kv : users) if (!kv.second.email.empty() && lowerEmail(kv.second.email) == want) return kv.first;
+    return "";
+}
+
 // Per-IP rate limit for POST /api/auth/google: 20 attempts in
 // 60 seconds. Returns true when the caller must be refused.
 // The endpoint is unauthenticated and does a JWKS fetch plus an
@@ -1542,6 +1734,12 @@ static void sendResponse(SocketFd fd, int status, const string& ctype, const str
 }
 static void sendJson(SocketFd fd, int status, const string& body) { sendResponse(fd, status, "application/json", body); }
 static void sendErr(SocketFd fd, int status, const string& msg) { sendJson(fd, status, "{\"error\":" + jsonStr(msg) + "}"); }
+// Same as sendErr, plus a machine-readable "code" the dashboard
+// can branch on without string-matching the message (used by the
+// login gate: code "email_not_verified" shows the resend box).
+static void sendErrCode(SocketFd fd, int status, const string& msg, const string& code) {
+    sendJson(fd, status, "{\"error\":" + jsonStr(msg) + ",\"code\":" + jsonStr(code) + "}");
+}
 
 static string getSessionUser(const Request& req) {
     if (req.auth.rfind("Bearer ", 0) != 0) return "";
@@ -1721,7 +1919,7 @@ static void handleApi(SocketFd fd, const Request& req, const string& path, const
     string method = req.method;
     // ---- register / login / logout (no token needed) ----
     if (path == "/api/register" && method == "POST") {
-        string username, password;
+        string username, password, email;
         if (!jsonStringField(req.body, "username", username) || !jsonStringField(req.body, "password", password))
             return sendErr(fd, 400, "Username and password are required.");
         // Security (public launch review, 2026-11-05): a username is written
@@ -1750,22 +1948,48 @@ static void handleApi(SocketFd fd, const Request& req, const string& path, const
         string confirm;
         if (jsonStringField(req.body, "confirm_password", confirm) && !confirm.empty() && confirm != password)
             return sendErr(fd, 400, "Passwords do not match.");
+        // Gmail auth batch (2026-12-06): registration takes an email
+        // (lowercased) and the account stays unverified until the
+        // verification link is clicked — login is blocked until then.
+        // The email is the address the verification, reset, welcome
+        // and task-complete mails go to, so it must be a real shape
+        // and must not already belong to another account.
+        if (!jsonStringField(req.body, "email", email) || email.empty())
+            return sendErr(fd, 400, "Email is required.");
+        email = lowerEmail(trimStr(email));
+        if (!validEmail(email))
+            return sendErr(fd, 400, "Enter a valid email address.");
         // C1/C2 fix (2026-11-10): if the user store cannot be read,
         // the user count is UNKNOWN — it must never be treated as
         // "no users yet" (that granted ADMIN after a store outage).
         // Answer 500, create nothing; the real error goes to the
-        // server console (stderr), never to the client.
-        map<string, pair<string, string>> users; string loadErr;
-        if (!loadUsers(users, loadErr)) {
+        // server console (stderr), never to the client. Both the
+        // user map and the auth records are loaded here: the email
+        // uniqueness check needs both (Google-linked emails live
+        // in the user map, password users' emails in auth records).
+        map<string, GoogleUser> users; string loadErr;
+        if (!loadGoogleUsers(users, loadErr)) {
             cerr << "[register] could not read user store: " << loadErr << "\n";
             return sendErr(fd, 500, "Could not create the account. Please try again later.");
         }
+        map<string, AuthRecord> recs;
+        if (!loadAuthRecords(recs, loadErr)) {
+            cerr << "[register] could not read auth records: " << loadErr << "\n";
+            return sendErr(fd, 500, "Could not create the account. Please try again later.");
+        }
         if (users.count(username)) return sendErr(fd, 400, "Username already exists.");
+        if (!findUsernameByEmail(email, users, recs).empty())
+            return sendErr(fd, 409, "An account with this email already exists.");
         string role = users.empty() ? "ADMIN" : "USER";
+        // Verification token: 32 random bytes, hex-encoded; only
+        // the SHA-256 hash is stored. The link works for 24 hours.
+        string verifyToken = makeAuthToken();
+        long long verifyExpires = (long long)time(nullptr) + 24 * 60 * 60;
+        string verifyHash = sha256Hex(verifyToken);
         if (pgMode()) {
             string err;
-            if (!pgstore::pgExec("INSERT INTO users (username, password_hash, role) VALUES ($1,$2,$3)",
-                                 {username, pdps_hash::hashPassword(password), role}, err)) {
+            if (!pgstore::pgExec("INSERT INTO users (username, password_hash, role, email, email_verified, email_verify_token_hash, email_verify_expires) VALUES ($1,$2,$3,$4,0,$5,$6)",
+                                 {username, pdps_hash::hashPassword(password), role, email, verifyHash, to_string(verifyExpires)}, err)) {
                 // Bug fix (2026-11-09): EVERY insert failure used to be
                 // reported as "Username already exists", which hid the
                 // real database error and made registration look broken
@@ -1775,17 +1999,43 @@ static void handleApi(SocketFd fd, const Request& req, const string& path, const
                 // failure is a server-side database problem, so say so
                 // and print the database error to the server console
                 // (stderr) for diagnosis. The database message is
-                // never sent to the client.
-                if (err.find("duplicate key") != string::npos)
+                // never sent to the client. (Gmail batch: a duplicate
+                // email hits the users_email_unique index and gets
+                // its own 409 answer.)
+                if (err.find("duplicate key") != string::npos) {
+                    if (err.find("users_email_unique") != string::npos)
+                        return sendErr(fd, 409, "An account with this email already exists.");
                     return sendErr(fd, 400, "Username already exists.");
+                }
                 cerr << "[register] could not save user '" << username << "': " << err << "\n";
                 return sendErr(fd, 500, "Could not create the account. Please try again later.");
             }
         } else {
-            FileLock lock("users.txt");
-            appendLine(joinPath(g_dataDir, "users.txt"), username + " " + pdps_hash::hashPassword(password) + " " + role);
+            {
+                FileLock lock("users.txt");
+                appendLine(joinPath(g_dataDir, "users.txt"), username + " " + pdps_hash::hashPassword(password) + " " + role);
+            }
+            AuthRecord rec;
+            rec.username = username; rec.email = email; rec.verified = false;
+            rec.verifyTokenHash = verifyHash; rec.verifyExpires = verifyExpires;
+            if (!saveAuthRecord(rec)) {
+                cerr << "[register] could not save auth record for '" << username << "'\n";
+                return sendErr(fd, 500, "Could not create the account. Please try again later.");
+            }
         }
-        return sendJson(fd, 201, "{\"username\":" + jsonStr(username) + ",\"role\":" + jsonStr(role) + "}");
+        // Best-effort: the account already exists at this point, so
+        // a mail failure must not fail the registration — the user
+        // can ask for a resend from the login page. (In log mode
+        // this writes mail_log.txt; in SMTP mode a failure is
+        // already printed by the mailer.)
+        if (!mailer::sendMail(email, "Verify your email — Personal Decision & Problem Solver",
+                              "Hello " + username + ",\n\nWelcome to Personal Decision & Problem Solver!\n\n"
+                              "Please verify your email address by clicking the link below (the link works for 24 hours):\n\n" +
+                              mailer::verificationLink(username, verifyToken) +
+                              "\n\nIf you did not create this account, you can ignore this email.\n\n— Personal Decision & Problem Solver\n",
+                              g_dataDir))
+            cerr << "[register] verification mail could not be sent to " << email << "\n";
+        return sendJson(fd, 201, "{\"username\":" + jsonStr(username) + ",\"role\":" + jsonStr(role) + ",\"email\":" + jsonStr(email) + "}");
     }
     if (path == "/api/login" && method == "POST") {
         string username, password;
@@ -1844,12 +2094,195 @@ static void handleApi(SocketFd fd, const Request& req, const string& path, const
                 }
             }
         }
+        // Gmail auth batch (2026-12-06): the login gate. The
+        // password is correct at this point; the session is only
+        // created when the email is verified (or the account is
+        // grandfathered — see isEmailVerified). A blocked login
+        // is NOT counted as a failed login (the rate limiter
+        // only counts wrong passwords), and a store read failure
+        // answers 500 instead of guessing — a session must never
+        // be created when the verified state is unknown.
+        {
+            map<string, GoogleUser> gusers; map<string, AuthRecord> recs; string gerr;
+            if (!loadGoogleUsers(gusers, gerr) || !loadAuthRecords(recs, gerr)) {
+                cerr << "[login] could not read user store for email gate: " << gerr << "\n";
+                return sendErr(fd, 500, "Could not sign you in. Please try again later.");
+            }
+            auto git = gusers.find(username);
+            if (git == gusers.end() || !isEmailVerified(git->second, recs))
+                return sendErrCode(fd, 403, "Please verify your email first. Check your inbox for the verification link.", "email_not_verified");
+        }
         string token = makeToken();
         { lock_guard<mutex> lk(g_sessionMutex); Session sess; sess.username = username; sess.expiry = (long long)time(nullptr) + kSessionTTL; sess.created = (long long)time(nullptr); sess.google = false; g_sessions[token] = sess; }
         return sendJson(fd, 200, "{\"username\":" + jsonStr(username) + ",\"role\":" + jsonStr(it->second.second) + ",\"token\":" + jsonStr(token) + "}");
     }
     if (path == "/api/logout" && method == "POST") {
         if (req.auth.rfind("Bearer ", 0) == 0) { lock_guard<mutex> lk(g_sessionMutex); g_sessions.erase(req.auth.substr(7)); }
+        return sendJson(fd, 200, "{\"ok\":true}");
+    }
+    // ---- Gmail auth (2026-12-06, Tarunno-style) ----
+    // POST /api/auth/verify-email: click the link in the
+    // verification mail. The token is 256-bit and unguessable;
+    // only its SHA-256 hash is stored. A correct, unexpired
+    // token marks the account verified, clears the token
+    // (single-use), and sends the welcome mail. An already
+    // verified account answers 200 (double-click safe).
+    if (path == "/api/auth/verify-email" && method == "POST") {
+        if (authRateLimited("verify:ip:" + peerIp, 20, 3600)) return sendErr(fd, 429, "Too many verification attempts. Try again later.");
+        string username, token;
+        if (!jsonStringField(req.body, "username", username) || !jsonStringField(req.body, "token", token) || token.empty())
+            return sendErr(fd, 400, "Invalid or expired verification link.");
+        map<string, GoogleUser> users; map<string, AuthRecord> recs; string loadErr;
+        if (!loadGoogleUsers(users, loadErr) || !loadAuthRecords(recs, loadErr)) {
+            cerr << "[verify-email] could not read user store: " << loadErr << "\n";
+            return sendErr(fd, 500, "Could not verify the email. Please try again later.");
+        }
+        auto uit = users.find(username);
+        if (uit == users.end()) return sendErr(fd, 400, "Invalid or expired verification link.");
+        auto rit = recs.find(username);
+        // Already verified (or grandfathered): the link is stale
+        // but the account is fine — answer success.
+        if (isEmailVerified(uit->second, recs)) return sendJson(fd, 200, "{\"verified\":true}");
+        if (rit == recs.end() || rit->second.verifyTokenHash.empty() || rit->second.verifyTokenHash != sha256Hex(token) || (long long)time(nullptr) > rit->second.verifyExpires)
+            return sendErr(fd, 400, "Invalid or expired verification link.");
+        rit->second.verified = true;
+        rit->second.verifyTokenHash.clear(); rit->second.verifyExpires = 0;
+        if (!saveAuthRecord(rit->second)) {
+            cerr << "[verify-email] could not save auth record for '" << username << "'\n";
+            return sendErr(fd, 500, "Could not verify the email. Please try again later.");
+        }
+        // Welcome mail, best-effort: verification already
+        // succeeded, so a mail failure never fails the call.
+        // The address comes from the auth record (in txt mode
+        // a password user's email lives only there).
+        if (!rit->second.email.empty())
+            mailer::sendMail(rit->second.email, "Welcome to Personal Decision & Problem Solver",
+                             "Hello " + username + ",\n\nYour email is verified — welcome to Personal Decision & Problem Solver!\n\n"
+                             "You can now sign in and use the dashboard: make decisions, manage tasks, track your budget and habits, and ask the AI helpers.\n\n— Personal Decision & Problem Solver\n",
+                             g_dataDir);
+        return sendJson(fd, 200, "{\"verified\":true}");
+    }
+    // POST /api/auth/resend-verification: send a fresh
+    // verification mail. Always answers 200 — it never says
+    // whether the account exists, is verified, or has an email
+    // (no enumeration). The plain token is never stored, so a
+    // live token cannot be re-sent: every resend issues a fresh
+    // token (24h) and the previous link stops working.
+    if (path == "/api/auth/resend-verification" && method == "POST") {
+        string username;
+        jsonStringField(req.body, "username", username);
+        if (authRateLimited("resend:ip:" + peerIp, 20, 3600) || (!username.empty() && authRateLimited("resend:user:" + username, 5, 3600)))
+            return sendErr(fd, 429, "Too many resend attempts. Try again later.");
+        if (!username.empty()) {
+            map<string, GoogleUser> users; map<string, AuthRecord> recs; string loadErr;
+            if (loadGoogleUsers(users, loadErr) && loadAuthRecords(recs, loadErr)) {
+                auto uit = users.find(username);
+                auto rit = recs.find(username);
+                if (uit != users.end() && rit != recs.end() && !rit->second.email.empty() && !isEmailVerified(uit->second, recs)) {
+                    long long now = (long long)time(nullptr);
+                    string token = makeAuthToken();
+                    rit->second.verifyTokenHash = sha256Hex(token);
+                    rit->second.verifyExpires = now + 24 * 60 * 60;
+                    if (saveAuthRecord(rit->second)) {
+                        mailer::sendMail(rit->second.email, "Verify your email — Personal Decision & Problem Solver",
+                                         "Hello " + username + ",\n\nHere is a new verification link for your Personal Decision & Problem Solver account (the link works for 24 hours):\n\n" +
+                                         mailer::verificationLink(username, token) +
+                                         "\n\nIf you did not ask for this, you can ignore this email.\n\n— Personal Decision & Problem Solver\n",
+                                         g_dataDir);
+                    } else {
+                        cerr << "[resend-verification] could not save auth record for '" << username << "'\n";
+                    }
+                }
+            }
+            // A store read failure here stays silent by design:
+            // the endpoint never reveals store state. The user
+            // can retry; the failure is on stderr above.
+        }
+        return sendJson(fd, 200, "{\"ok\":true}");
+    }
+    // POST /api/auth/forgot-password: mail a 60-minute reset
+    // link. Always answers 200, whether or not the email
+    // belongs to an account (no enumeration). Only password
+    // accounts get a link — a Google-only account has no
+    // password to reset (its owner signs in with Google).
+    if (path == "/api/auth/forgot-password" && method == "POST") {
+        string email;
+        jsonStringField(req.body, "email", email);
+        email = lowerEmail(trimStr(email));
+        if (authRateLimited("forgot:ip:" + peerIp, 20, 3600) || (!email.empty() && authRateLimited("forgot:email:" + email, 5, 3600)))
+            return sendErr(fd, 429, "Too many password reset attempts. Try again later.");
+        if (!email.empty() && validEmail(email)) {
+            map<string, GoogleUser> users; map<string, AuthRecord> recs; string loadErr;
+            if (loadGoogleUsers(users, loadErr) && loadAuthRecords(recs, loadErr)) {
+                string username = findUsernameByEmail(email, users, recs);
+                if (!username.empty()) {
+                    auto uit = users.find(username);
+                    if (uit != users.end() && uit->second.hasPassword()) {
+                        auto rit = recs.find(username);
+                        if (rit != recs.end()) {
+                            long long now = (long long)time(nullptr);
+                            string token = makeAuthToken();
+                            rit->second.resetTokenHash = sha256Hex(token);
+                            rit->second.resetExpires = now + 60 * 60;
+                            if (saveAuthRecord(rit->second)) {
+                                mailer::sendMail(email, "Reset your password — Personal Decision & Problem Solver",
+                                                 "Hello " + username + ",\n\nYou asked to reset your password for Personal Decision & Problem Solver. Click the link below to choose a new password (the link works for 60 minutes and can only be used once):\n\n" +
+                                                 mailer::resetLink(email, token) +
+                                                 "\n\nIf you did not ask for this, you can ignore this email — your password stays unchanged.\n\n— Personal Decision & Problem Solver\n",
+                                                 g_dataDir);
+                            } else {
+                                cerr << "[forgot-password] could not save auth record for '" << username << "'\n";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return sendJson(fd, 200, "{\"ok\":true}");
+    }
+    // POST /api/auth/reset-password: use a reset link to set a
+    // new password. Same password rules as registration (8+
+    // chars, letter + digit). The token is single-use and
+    // expires after 60 minutes; it is consumed (cleared) BEFORE
+    // the password is changed, so a failed password write can
+    // never leave a live token behind. A successful reset also
+    // marks the email verified — the link itself proves control
+    // of the inbox. Wrong, expired, or reused tokens answer
+    // one generic 400 (no detail to guess from).
+    if (path == "/api/auth/reset-password" && method == "POST") {
+        string email, token, newPassword, confirm;
+        if (!jsonStringField(req.body, "email", email) || !jsonStringField(req.body, "token", token) ||
+            !jsonStringField(req.body, "new_password", newPassword))
+            return sendErr(fd, 400, "Invalid or expired reset link.");
+        email = lowerEmail(trimStr(email));
+        bool letter = false, digit = false;
+        for (char c : newPassword) { if (isalpha((unsigned char)c)) letter = true; if (isdigit((unsigned char)c)) digit = true; }
+        if (newPassword.size() < 8 || !letter || !digit)
+            return sendErr(fd, 400, "Password must be 8+ characters with a letter and a digit.");
+        if (jsonStringField(req.body, "confirm_password", confirm) && !confirm.empty() && confirm != newPassword)
+            return sendErr(fd, 400, "Passwords do not match.");
+        map<string, GoogleUser> users; map<string, AuthRecord> recs; string loadErr;
+        if (!loadGoogleUsers(users, loadErr) || !loadAuthRecords(recs, loadErr)) {
+            cerr << "[reset-password] could not read user store: " << loadErr << "\n";
+            return sendErr(fd, 500, "Could not reset the password. Please try again later.");
+        }
+        string username = findUsernameByEmail(email, users, recs);
+        auto uit = username.empty() ? users.end() : users.find(username);
+        auto rit = username.empty() ? recs.end() : recs.find(username);
+        if (uit == users.end() || !uit->second.hasPassword() || rit == recs.end() ||
+            rit->second.resetTokenHash.empty() || rit->second.resetTokenHash != sha256Hex(token) ||
+            (long long)time(nullptr) > rit->second.resetExpires)
+            return sendErr(fd, 400, "Invalid or expired reset link.");
+        rit->second.resetTokenHash.clear(); rit->second.resetExpires = 0;
+        rit->second.verified = true;
+        if (!saveAuthRecord(rit->second)) {
+            cerr << "[reset-password] could not consume token for '" << username << "'\n";
+            return sendErr(fd, 500, "Could not reset the password. Please try again later.");
+        }
+        if (!setPasswordHash(username, pdps_hash::hashPassword(newPassword))) {
+            cerr << "[reset-password] could not save new password for '" << username << "' (token already consumed — request a new link)\n";
+            return sendErr(fd, 500, "Could not reset the password. Please request a new reset link and try again.");
+        }
         return sendJson(fd, 200, "{\"ok\":true}");
     }
     // ---- Google Sign-In (Phase 3, public) ----
@@ -1901,11 +2334,22 @@ static void handleApi(SocketFd fd, const Request& req, const string& path, const
             // let a Google account take over that email's
             // identity. The owner signs in with their password
             // and links Google from their profile instead.
-            for (auto& kv : users) {
-                if (!kv.second.email.empty() && kv.second.email == vr.claims.email) {
-                    cerr << "[google] email already belongs to account '" << kv.first << "'\n";
-                    return sendErr(fd, 409, "An account with this email already exists. Sign in with your password, then link Google from your profile.");
-                }
+            // Gmail auth batch (2026-12-06): password accounts
+            // now HAVE emails (verified at registration), so the
+            // check must consult the auth records too — a
+            // GoogleUser email alone misses txt-mode password
+            // users, txt and pg would disagree, and two accounts
+            // could end up sharing one email (forgot-password
+            // could no longer tell them apart).
+            map<string, AuthRecord> recs; string rerr;
+            if (!loadAuthRecords(recs, rerr)) {
+                cerr << "[google] could not read auth records: " << rerr << "\n";
+                return sendErr(fd, 500, "Could not verify the account. Please try again later.");
+            }
+            string holder = findUsernameByEmail(vr.claims.email, users, recs);
+            if (!holder.empty()) {
+                cerr << "[google] email already belongs to account '" << holder << "'\n";
+                return sendErr(fd, 409, "An account with this email already exists. Sign in with your password, then link Google from your profile.");
             }
             username = deriveGoogleUsername(vr.claims.email, vr.claims.sub, users);
             if (username.empty()) {
@@ -1923,7 +2367,10 @@ static void handleApi(SocketFd fd, const Request& req, const string& path, const
                 // accounts store NULL, never a random password).
                 // pgQuery parameters are always strings, so NULL
                 // cannot be passed as a parameter.
-                if (!pgstore::pgExec("INSERT INTO users (username, password_hash, role, email, google_sub, auth_provider, display_name) VALUES ($1, NULL, $2, $3, $4, 'google', $5)",
+                // Gmail auth batch: the Google ID token verified
+                // this email, so the account starts verified
+                // (email_verified=1 survives a later unlink).
+                if (!pgstore::pgExec("INSERT INTO users (username, password_hash, role, email, google_sub, auth_provider, display_name, email_verified) VALUES ($1, NULL, $2, $3, $4, 'google', $5, 1)",
                                      {username, role, nu.email, nu.googleSub, nu.displayName}, err)) {
                     if (err.find("duplicate key") != string::npos)
                         return sendErr(fd, 409, "This Google account is already registered. Try signing in again.");
@@ -2004,6 +2451,22 @@ static void handleApi(SocketFd fd, const Request& req, const string& path, const
             if (kv.first != user && !kv.second.email.empty() && kv.second.email == vr.claims.email)
                 return sendErr(fd, 409, "This email belongs to another account.");
         }
+        // Gmail auth batch (2026-12-06): the loop above only sees
+        // Google-linked emails; password users' emails live in
+        // the auth records (txt mode), so check those too —
+        // otherwise txt and pg would disagree about whether the
+        // email is taken. The current user's own email is fine
+        // (linking your own address to your own account).
+        {
+            map<string, AuthRecord> recs; string rerr;
+            if (!loadAuthRecords(recs, rerr)) {
+                cerr << "[google] could not read auth records: " << rerr << "\n";
+                return sendErr(fd, 500, "Could not link the Google account. Please try again later.");
+            }
+            string holder = findUsernameByEmail(vr.claims.email, users, recs);
+            if (!holder.empty() && holder != user)
+                return sendErr(fd, 409, "This email belongs to another account.");
+        }
         if (me->second.hasGoogle()) {
             if (me->second.googleSub == vr.claims.sub) return sendJson(fd, 200, "{\"linked\":true}");
             return sendErr(fd, 409, "This account is already linked to a different Google account.");
@@ -2014,7 +2477,10 @@ static void handleApi(SocketFd fd, const Request& req, const string& path, const
         me->second.authProvider = me->second.hasPassword() ? "both" : "google";
         if (pgMode()) {
             string err;
-            if (!pgstore::pgExec("UPDATE users SET email = $1, google_sub = $2, auth_provider = $3, display_name = $4 WHERE username = $5",
+            // Gmail auth batch: the linked Google email is
+            // verified by Google, so the account counts as
+            // verified from here on (survives a later unlink).
+            if (!pgstore::pgExec("UPDATE users SET email = $1, google_sub = $2, auth_provider = $3, display_name = $4, email_verified = 1 WHERE username = $5",
                                  {me->second.email, me->second.googleSub, me->second.authProvider, me->second.displayName, user}, err)) {
                 if (err.find("duplicate key") != string::npos)
                     return sendErr(fd, 409, "This Google account or email is already linked to another account.");
@@ -2026,6 +2492,24 @@ static void handleApi(SocketFd fd, const Request& req, const string& path, const
             if (!saveGoogleLinksTxt(users)) {
                 cerr << "[google] could not save Google link for '" << user << "' (txt mode)\n";
                 return sendErr(fd, 500, "Could not link the Google account. Please try again later.");
+            }
+        }
+        // Gmail auth batch: in txt mode the auth record is the
+        // only place a Google-verified email survives an unlink
+        // (pg mode already set email_verified=1 above), so
+        // record it here. A pending verification token for the
+        // old email is cleared — the Google verification
+        // supersedes it.
+        if (!pgMode()) {
+            map<string, AuthRecord> recs; string rerr;
+            if (loadAuthRecords(recs, rerr)) {
+                AuthRecord rec;
+                auto rit = recs.find(user);
+                if (rit != recs.end()) rec = rit->second;
+                rec.username = user; rec.email = vr.claims.email; rec.verified = true;
+                rec.verifyTokenHash.clear(); rec.verifyExpires = 0;
+                if (!saveAuthRecord(rec))
+                    cerr << "[google] could not save auth record for link '" << user << "'\n";
             }
         }
         return sendJson(fd, 200, "{\"linked\":true}");
@@ -2857,7 +3341,36 @@ static void handleApi(SocketFd fd, const Request& req, const string& path, const
         }
         string status; if (!jsonStringField(req.body, "status", status) || (status != "Pending" && status != "In Progress" && status != "Completed"))
             return sendErr(fd, 400, "Status must be Pending, In Progress, or Completed.");
-        found->status = status; Task copy = *found; saveTasks(tasks);
+        // Gmail auth batch (2026-12-06): the task-complete mail.
+        // Only a real transition TO Completed mails — never a
+        // re-PATCH of an already Completed task, and never a
+        // move to another status. The mail goes to the task
+        // OWNER only (ownerVisible above already limits this
+        // PATCH to the owner's own tasks, so the owner is the
+        // requester). The mail is sent only when the save
+        // succeeded, and a mail failure never fails the PATCH:
+        // the status change already persisted.
+        string prevStatus = found->status;
+        found->status = status; Task copy = *found;
+        bool saved = saveTasks(tasks);
+        if (saved && prevStatus != "Completed" && status == "Completed") {
+            map<string, GoogleUser> gusers; map<string, AuthRecord> recs; string gerr;
+            string ownerEmail;
+            if (loadGoogleUsers(gusers, gerr) && loadAuthRecords(recs, gerr)) {
+                auto rit = recs.find(copy.owner);
+                if (rit != recs.end()) ownerEmail = rit->second.email;
+                if (ownerEmail.empty()) {
+                    auto git = gusers.find(copy.owner);
+                    if (git != gusers.end()) ownerEmail = git->second.email;
+                }
+            }
+            // No email on file (legacy account): no mail, no
+            // crash — the PATCH already succeeded above.
+            if (!ownerEmail.empty())
+                mailer::sendMail(ownerEmail, "Task completed: " + copy.title,
+                                 "Hello " + copy.owner + ",\n\nYou completed the task \"" + copy.title + "\" on " + nowStamp() + ".\n\n— Personal Decision & Problem Solver\n",
+                                 g_dataDir);
+        }
         return sendJson(fd, 200, taskJson(copy));
     }
 

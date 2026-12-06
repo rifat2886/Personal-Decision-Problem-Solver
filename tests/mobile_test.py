@@ -12,6 +12,8 @@ run) without changing any data files.
 Usage: python3 tests/mobile_test.py --server ./cpp_server --port 8140
 """
 import argparse, http.server, json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+
+from gmail_helper import mail_token
 PASS = FAIL = 0
 def check(name, cond, detail=""):
     global PASS, FAIL
@@ -62,6 +64,16 @@ def main():
     from playwright.sync_api import sync_playwright
     tmp = tempfile.mkdtemp(prefix="pdps-mobile-test-")
     base = f"http://127.0.0.1:{args.port}"
+
+    def verify_via_link(pg, username, email):
+        # Gmail batch (2026-12-06): after registration, click the
+        # verification link from the mail log (log mode) — login
+        # stays blocked until then.
+        token = mail_token(tmp, email, "Verify your email", "verify")
+        assert token, f"no verification mail for {username}"
+        pg.goto(base + f"/?verify={token}&user={username}", timeout=15000)
+        pg.wait_for_function("document.getElementById('verifyMsg').textContent.includes('verified')", timeout=10000)
+
     mock = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockGemini)
     mock_port = mock.server_address[1]
     threading.Thread(target=mock.serve_forever, daemon=True).start()
@@ -96,9 +108,10 @@ def main():
             page = browser.new_page(viewport={"width": 390, "height": 844})
             page.goto(base + "/", timeout=15000)
             page.click("#menuBtn"); page.click("button[data-section='auth']")
-            page.fill("#regUser", "mobileuser"); page.fill("#regPass", "Mobile123"); page.fill("#regPassConfirm", "Mobile123"); page.click("#regBtn")
+            page.fill("#regUser", "mobileuser"); page.fill("#regPass", "Mobile123"); page.fill("#regPassConfirm", "Mobile123"); page.fill("#regEmail", "mobileuser@example.com"); page.click("#regBtn")
             page.wait_for_function("document.getElementById('regMsg').textContent.includes('Registered')", timeout=10000)
             check("mobile registration", "registered" in page.content().lower() or "success" in page.content().lower())
+            verify_via_link(page, "mobileuser", "mobileuser@example.com")
             page.fill("#loginUser", "mobileuser"); page.fill("#loginPass", "Mobile123"); page.click("#loginBtn")
             page.wait_for_function("document.querySelector('section.active')?.id === 'overview'", timeout=10000)
             page.click("#menuBtn"); page.click("button[data-section='tasks']")
@@ -222,8 +235,9 @@ def main():
             page2 = browser.new_page(viewport={"width": 390, "height": 844})
             page2.goto(base + "/", timeout=15000)
             page2.click("#menuBtn"); page2.click("button[data-section='auth']")
-            page2.fill("#regUser", "mobileuser2"); page2.fill("#regPass", "Mobile123"); page2.fill("#regPassConfirm", "Mobile123"); page2.click("#regBtn")
+            page2.fill("#regUser", "mobileuser2"); page2.fill("#regPass", "Mobile123"); page2.fill("#regPassConfirm", "Mobile123"); page2.fill("#regEmail", "mobileuser2@example.com"); page2.click("#regBtn")
             page2.wait_for_function("document.getElementById('regMsg').textContent.includes('Registered')", timeout=10000)
+            verify_via_link(page2, "mobileuser2", "mobileuser2@example.com")
             page2.fill("#loginUser", "mobileuser2"); page2.fill("#loginPass", "Mobile123"); page2.click("#loginBtn")
             page2.wait_for_function("document.querySelector('section.active')?.id === 'overview'", timeout=10000)
             page2.click("#menuBtn"); page2.click("button[data-section='ai-history']")

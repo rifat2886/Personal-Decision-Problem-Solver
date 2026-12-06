@@ -5,6 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="description" content="Personal Decision & Problem Solver — dashboard connected to the same data files as the C++ app.">
 <title>Personal Decision &amp; Problem Solver — Dashboard</title>
+<!-- Inline SVG favicon (navy "P"): without an icon link the
+     browser requests /favicon.ico on every load and the server
+     answers 404, which Chromium logs as a console error. A data
+     URI needs no new file and no server route. -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2309135C'/%3E%3Ctext x='16' y='22' font-size='18' font-family='Arial' font-weight='bold' fill='white' text-anchor='middle'%3EP%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 <!-- Animate.css 4.1.1, vendored locally (dashboard/animate.min.css) —
      never a CDN, so the dashboard works offline. See the header
@@ -123,11 +128,23 @@
         <div class="google-divider"><span>or</span></div>
         <div class="google-btn-wrap" id="googleSignInLogin"></div>
         <div id="loginMsg"></div>
+        <p class="muted"><a href="#" id="forgotLink">Forgot password?</a></p>
+        <div id="forgotBox" style="display:none">
+          <label>Email <input id="forgotEmail" type="email" autocomplete="email"></label>
+          <button class="btn btn-primary" id="forgotBtn">Send reset link</button>
+          <div id="forgotMsg"></div>
+        </div>
+        <div id="resendBox" style="display:none">
+          <p class="muted">Your email is not verified yet. Check your inbox for the verification link, or ask for a new one.</p>
+          <button class="btn btn-primary" id="resendBtn">Resend verification mail</button>
+          <div id="resendMsg"></div>
+        </div>
       </div>
       <div class="card">
         <h3>Register</h3>
-        <p class="reg-hint" id="regHint"><b>How to register:</b> pick any username with no spaces (for example: Rifat2886). Your password must be at least 8 characters and include a letter and a number — then type it again to confirm.</p>
+        <p class="reg-hint" id="regHint"><b>How to register:</b> pick any username with no spaces (for example: Rifat2886). Your password must be at least 8 characters and include a letter and a number — then type it again to confirm. Give a real email address: we send a verification link there, and you must click it before you can log in.</p>
         <label>Username <input id="regUser" autocomplete="username"></label>
+        <label>Email <input id="regEmail" type="email" autocomplete="email"></label>
         <label>Password <input id="regPass" type="password" autocomplete="new-password"></label>
         <label>Confirm password <input id="regPassConfirm" type="password" autocomplete="new-password"></label>
         <button class="btn btn-primary" id="regBtn">Register</button>
@@ -136,6 +153,15 @@
         <div id="regMsg"></div>
       </div>
     </div>
+    <div class="card" id="resetCard" style="display:none">
+      <h3>Choose a new password</h3>
+      <p class="muted">Your reset link is valid for 60 minutes and can only be used once.</p>
+      <label>New password <input id="resetPass" type="password" autocomplete="new-password"></label>
+      <label>Confirm new password <input id="resetPassConfirm" type="password" autocomplete="new-password"></label>
+      <button class="btn btn-primary" id="resetBtn">Reset password</button>
+      <div id="resetMsg"></div>
+    </div>
+    <div id="verifyMsg"></div>
   </section>
 
   <section id="overview">

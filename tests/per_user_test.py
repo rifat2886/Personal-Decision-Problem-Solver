@@ -28,6 +28,8 @@ import time
 import urllib.error
 import urllib.request
 
+from gmail_helper import verify_user
+
 PASS = 0
 FAIL = 0
 
@@ -74,8 +76,11 @@ def login(port, username, password):
 
 
 def register(port, username, password):
+    # Gmail batch (2026-12-06): registration takes an email; the
+    # Python server ignores the extra field.
     status, body = req(port, "POST", "/api/register",
-                       body={"username": username, "password": password})
+                       body={"username": username, "password": password,
+                             "email": f"{username}@example.com"})
     assert status in (200, 201), (username, body)
 
 
@@ -98,6 +103,11 @@ def main():
                             stderr=subprocess.STDOUT, text=True)
     try:
         port = args.port
+        # Gmail batch (2026-12-06): on the C++ server a fresh
+        # account must verify its email before login; the Python
+        # server has no mailer or gate.
+        IS_CPP = "server.py" not in args.server_cmd
+        BASE = f"http://127.0.0.1:{port}"
         for _ in range(30):
             status, _ = req(port, "GET", "/")
             if status != 0:
@@ -110,6 +120,9 @@ def main():
         # Single-user legacy: Alice registers first (ADMIN), legacy
         # record must be visible to her (sole user) and preserved.
         register(port, "alice", "AlicePass123")
+        if IS_CPP:
+            ok, why = verify_user(BASE, tmp, "alice", "alice@example.com")
+            assert ok, why
         tok_a = login(port, "alice", "AlicePass123")
         status, body = req(port, "GET", "/api/decisions", token=tok_a)
         check("single-user legacy visible to sole user",
@@ -138,6 +151,9 @@ def main():
 
         # Bob registers; legacy must now be hidden from BOTH users.
         register(port, "bob", "BobPass123")
+        if IS_CPP:
+            ok, why = verify_user(BASE, tmp, "bob", "bob@example.com")
+            assert ok, why
         tok_b = login(port, "bob", "BobPass123")
         status, body = req(port, "GET", "/api/decisions", token=tok_b)
         check("multi-user legacy hidden from bob",

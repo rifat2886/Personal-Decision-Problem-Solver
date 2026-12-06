@@ -28,6 +28,8 @@ import threading
 import time
 from datetime import date, timedelta
 
+from gmail_helper import mail_token
+
 PASS = 0
 FAIL = 0
 ERRORS = []
@@ -128,6 +130,16 @@ def main():
     outdir = os.path.abspath(args.out)
     os.makedirs(outdir, exist_ok=True)
     base = f"http://127.0.0.1:{args.port}"
+
+    def verify_via_link(pg, username, email):
+        # Gmail batch (2026-12-06): after registration, click the
+        # verification link from the mail log (log mode) — login
+        # stays blocked until then.
+        token = mail_token(tmp, email, "Verify your email", "verify")
+        assert token, f"no verification mail for {username}"
+        pg.goto(base + f"/?verify={token}&user={username}", timeout=15000)
+        pg.wait_for_function("document.getElementById('verifyMsg').textContent.includes('verified')", timeout=10000)
+
     mock = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockGemini)
     mock_port = mock.server_address[1]
     threading.Thread(target=mock.serve_forever, daemon=True).start()
@@ -171,6 +183,7 @@ def main():
             page.fill("#regUser", "browseruser")
             page.fill("#regPass", "Browser123")
             page.fill("#regPassConfirm", "Browser123")
+            page.fill("#regEmail", "browseruser@example.com")
             page.click("#regBtn")
             # Do NOT use a fixed wait here: the C++ server's PBKDF2
             # (100k iterations, hand-written SHA-256) takes ~1.9s per
@@ -180,6 +193,9 @@ def main():
             # registration message instead (same lesson as mobile_test).
             page.wait_for_function("document.querySelector('#regMsg').textContent.includes('Registered')")
             check("registration message", "success" in page.content().lower() or "registered" in page.content().lower())
+            # Gmail batch (2026-12-06): login stays blocked until
+            # the verification link from the mail is clicked.
+            verify_via_link(page, "browseruser", "browseruser@example.com")
 
             # Login.
             page.fill("#loginUser", "browseruser")
@@ -394,12 +410,24 @@ def main():
             check("graphics task chart data", taskch is not None and taskch["data"] == [[1, 1]], str(taskch))
             check("graphics trend canvas present", page.locator("#ovTrend canvas").count() == 1)
             trend = chart_data(page, "#ovTrend canvas")
-            check("graphics trend 6 months", trend is not None and len(trend["labels"]) == 6
-                  and trend["labels"][-1] == "Nov 26", str(trend and trend["labels"]))
+            # Trend: the last 6 months end at the CURRENT month
+            # (Dec 26 now — the old hard-coded "Nov 26" rotted
+            # when the calendar moved past November 2026). The
+            # November 2026 transactions (income 5100, expense
+            # 1500) sit at Nov 26's index in the window.
+            today = date.today()
+            exp_labels = []
+            for back in range(5, -1, -1):
+                mm = today.month - back; yy = today.year
+                while mm <= 0:
+                    mm += 12; yy -= 1
+                exp_labels.append(date(yy, mm, 1).strftime("%b %y"))
+            nov_idx = exp_labels.index("Nov 26") if "Nov 26" in exp_labels else -1
+            check("graphics trend 6 months", trend is not None and trend["labels"] == exp_labels, str(trend and trend["labels"]))
             check("graphics trend Nov income 5100",
-                  trend is not None and trend["data"][0][-1] == 5100, str(trend and trend["data"]))
+                  trend is not None and nov_idx >= 0 and trend["data"][0][nov_idx] == 5100, str(trend and trend["data"]))
             check("graphics trend Nov expense 1500",
-                  trend is not None and trend["data"][1][-1] == 1500, str(trend and trend["data"]))
+                  trend is not None and nov_idx >= 0 and trend["data"][1][nov_idx] == 1500, str(trend and trend["data"]))
 
             # Expense categories (Budget). Category names live on
             # the canvas (Chart.js axis labels), so the wait is
@@ -475,8 +503,10 @@ def main():
             epage.fill("#regUser", "emptyuser")
             epage.fill("#regPass", "Empty1234")
             epage.fill("#regPassConfirm", "Empty1234")
+            epage.fill("#regEmail", "emptyuser@example.com")
             epage.click("#regBtn")
             epage.wait_for_function("document.querySelector('#regMsg').textContent.includes('Registered')")
+            verify_via_link(epage, "emptyuser", "emptyuser@example.com")
             epage.fill("#loginUser", "emptyuser")
             epage.fill("#loginPass", "Empty1234")
             epage.click("#loginBtn")
@@ -800,8 +830,10 @@ def main():
             lpage.fill("#regUser", "pinuser")
             lpage.fill("#regPass", "Pin12345")
             lpage.fill("#regPassConfirm", "Pin12345")
+            lpage.fill("#regEmail", "pinuser@example.com")
             lpage.click("#regBtn")
             lpage.wait_for_function("document.querySelector('#regMsg').textContent.includes('Registered')")
+            verify_via_link(lpage, "pinuser", "pinuser@example.com")
             lpage.fill("#loginUser", "pinuser")
             lpage.fill("#loginPass", "Pin12345")
             lpage.click("#loginBtn")

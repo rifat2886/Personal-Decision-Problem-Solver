@@ -16,6 +16,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+from gmail_helper import mail_body, mail_count, mail_token, verify_user
 
 PASS = 0
 FAIL = 0
@@ -91,6 +94,13 @@ def main():
             return 1
 
         port = args.port
+        # Gmail auth batch (2026-12-06): the Python server has no
+        # mailer (501 stubs), so the whole Gmail section below runs
+        # on the C++ server only. The py run must stay at exactly
+        # 97 checks (ci.yml greps for it), so every Gmail check is
+        # behind IS_CPP — including the newuser verify below.
+        IS_CPP = "server.py" not in args.server_cmd
+        BASE = f"http://127.0.0.1:{port}"
         # 1. Old plaintext account logs in, then is migrated to a hash.
         status, body = req(port, "POST", "/api/login",
                            body={"username": "olduser", "password": "OldPass123"})
@@ -107,12 +117,18 @@ def main():
         token_old = body.get("token", token_old)
 
         # 2. New registration is hashed, second user is USER, admin list.
+        # Gmail batch: registration takes an email and the account
+        # stays unverified until the link is clicked (C++ only).
         status, body = req(port, "POST", "/api/register",
-                           body={"username": "newuser", "password": "NewPass123"})
+                           body={"username": "newuser", "password": "NewPass123",
+                                 "email": "newuser@example.com"})
         check("register newuser", status == 201 and body.get("role") == "USER", str(body))
         with open(os.path.join(tmp, "users.txt")) as f:
             check("new account hashed",
                   "NewPass123" not in f.read())
+        if IS_CPP:
+            ok, why = verify_user(BASE, tmp, "newuser", "newuser@example.com")
+            check("newuser verify", ok, why)
         status, body = req(port, "POST", "/api/login",
                            body={"username": "newuser", "password": "NewPass123"})
         check("newuser login", status == 200 and "token" in body, str(body))
@@ -122,11 +138,13 @@ def main():
         # registers, mismatched confirm is rejected with 400.
         status, body = req(port, "POST", "/api/register",
                            body={"username": "confirmuser", "password": "Confirm123",
-                                 "confirm_password": "Confirm123"})
+                                 "confirm_password": "Confirm123",
+                                 "email": "confirmuser@example.com"})
         check("register with matching confirm", status == 201, str(body))
         status, body = req(port, "POST", "/api/register",
                            body={"username": "mismatchuser", "password": "Mismatch123",
-                                 "confirm_password": "Other1234"})
+                                 "confirm_password": "Other1234",
+                                 "email": "mismatchuser@example.com"})
         check("register with mismatched confirm 400", status == 400, str(body))
         status, body = req(port, "GET", "/api/admin", token=token_new)
         check("non-admin admin endpoint 403", status == 403, str(body))
@@ -483,6 +501,171 @@ def main():
             check("google set-password without token 401", status == 401, str(status))
             status, body = req(port, "POST", "/api/auth/google", body={})
             check("google sign-in missing credential 400", status == 400, str(body))
+        # 6. Gmail auth (2026-12-06, C++ server only): registration
+        # with email verification, the login gate, resend,
+        # forgot + reset (60-min, single-use, no enumeration),
+        # and the task-complete mail. The Python server has none
+        # of this (501 stubs), so the whole section is skipped
+        # there and the py run stays at 97 checks. Tokens come
+        # from mail_log.txt (log mode, no real credentials).
+        # Rate limits in play: verify 20/hour per IP, resend and
+        # forgot 5/hour per identity + 20/hour per IP — every
+        # identity here stays at 1-2 calls.
+        if IS_CPP:
+            status, body = req(port, "POST", "/api/register",
+                               body={"username": "gmailuser", "password": "Gmail1234"})
+            check("gmail register without email 400", status == 400, str(body))
+            status, body = req(port, "POST", "/api/register",
+                               body={"username": "gmailuser", "password": "Gmail1234",
+                                     "email": "not-an-email"})
+            check("gmail register bad email 400", status == 400, str(body))
+            status, body = req(port, "POST", "/api/register",
+                               body={"username": "gmailuser", "password": "Gmail1234",
+                                     "email": "gmailuser@example.com"})
+            check("gmail register with email 201", status == 201 and body.get("email") == "gmailuser@example.com", str(body))
+            check("gmail verification mail sent",
+                  mail_body(tmp, "gmailuser@example.com", "Verify your email") is not None)
+            status, body = req(port, "POST", "/api/register",
+                               body={"username": "gmailuser2", "password": "Gmail1234",
+                                     "email": "gmailuser@example.com"})
+            check("gmail duplicate email 409", status == 409, str(body))
+            status, body = req(port, "POST", "/api/login",
+                               body={"username": "gmailuser", "password": "Gmail1234"})
+            check("gmail login before verify 403", status == 403 and body.get("code") == "email_not_verified", str(body))
+            status, body = req(port, "POST", "/api/auth/verify-email",
+                               body={"username": "gmailuser", "token": "0" * 64})
+            check("gmail verify wrong token 400", status == 400, str(body))
+            ok, why = verify_user(BASE, tmp, "gmailuser", "gmailuser@example.com")
+            check("gmail verify correct token", ok, why)
+            check("gmail welcome mail sent",
+                  mail_body(tmp, "gmailuser@example.com", "Welcome to") is not None)
+            status, body = req(port, "POST", "/api/login",
+                               body={"username": "gmailuser", "password": "Gmail1234"})
+            check("gmail login after verify 200", status == 200 and "token" in body, str(body))
+            token_gmail = body.get("token", "")
+            # Resend for a verified account: 200, no new mail.
+            before = mail_count(tmp, "gmailuser@example.com", "Verify your email")
+            status, body = req(port, "POST", "/api/auth/resend-verification",
+                               body={"username": "gmailuser"})
+            check("gmail resend verified 200", status == 200, str(body))
+            check("gmail resend verified sends no mail",
+                  mail_count(tmp, "gmailuser@example.com", "Verify your email") == before)
+            # Second user: expired token, resend, old link dead, new link works.
+            status, body = req(port, "POST", "/api/register",
+                               body={"username": "gmailuser2", "password": "Gmail1234",
+                                     "email": "gmailuser2@example.com"})
+            check("gmail register second user 201", status == 201, str(body))
+            token1 = mail_token(tmp, "gmailuser2@example.com", "Verify your email", "verify")
+            check("gmail second user token in mail", bool(token1))
+            auth_path = os.path.join(tmp, "auth_tokens.txt")
+            lines = open(auth_path).read().splitlines()
+            open(auth_path, "w").write("\n".join(
+                "|".join(p[:4] + ["1"] + p[5:]) if len(p) == 7 and p[0] == "gmailuser2" else ln
+                for ln, p in ((ln, ln.split("|")) for ln in lines)) + "\n")
+            status, body = req(port, "POST", "/api/auth/verify-email",
+                               body={"username": "gmailuser2", "token": token1})
+            check("gmail verify expired token 400", status == 400, str(body))
+            before2 = mail_count(tmp, "gmailuser2@example.com", "Verify your email")
+            status, body = req(port, "POST", "/api/auth/resend-verification",
+                               body={"username": "gmailuser2"})
+            check("gmail resend unverified 200", status == 200, str(body))
+            check("gmail resend unverified sends mail",
+                  mail_count(tmp, "gmailuser2@example.com", "Verify your email") == before2 + 1)
+            status, body = req(port, "POST", "/api/auth/verify-email",
+                               body={"username": "gmailuser2", "token": token1})
+            check("gmail old link dead after resend 400", status == 400, str(body))
+            ok, why = verify_user(BASE, tmp, "gmailuser2", "gmailuser2@example.com")
+            check("gmail verify new token", ok, why)
+            status, body = req(port, "POST", "/api/login",
+                               body={"username": "gmailuser2", "password": "Gmail1234"})
+            check("gmail second user login 200", status == 200 and "token" in body, str(body))
+            # Forgot password: unknown email answers 200 and sends
+            # nothing (no enumeration); known email gets a link.
+            status, body = req(port, "POST", "/api/auth/forgot-password",
+                               body={"email": "nobody@example.com"})
+            check("gmail forgot unknown email 200", status == 200, str(body))
+            check("gmail forgot unknown sends no mail",
+                  mail_count(tmp, "nobody@example.com", "Reset your password") == 0)
+            status, body = req(port, "POST", "/api/auth/forgot-password",
+                               body={"email": "gmailuser@example.com"})
+            check("gmail forgot known email 200", status == 200, str(body))
+            reset_token = mail_token(tmp, "gmailuser@example.com", "Reset your password", "reset")
+            check("gmail reset token in mail", bool(reset_token))
+            status, body = req(port, "POST", "/api/auth/reset-password",
+                               body={"email": "gmailuser@example.com", "token": "0" * 64,
+                                     "new_password": "NewPass123"})
+            check("gmail reset wrong token 400", status == 400, str(body))
+            status, body = req(port, "POST", "/api/auth/reset-password",
+                               body={"email": "gmailuser@example.com", "token": reset_token,
+                                     "new_password": "short"})
+            check("gmail reset weak password 400", status == 400, str(body))
+            status, body = req(port, "POST", "/api/auth/reset-password",
+                               body={"email": "gmailuser@example.com", "token": reset_token,
+                                     "new_password": "NewPass123"})
+            check("gmail reset correct token 200", status == 200, str(body))
+            status, body = req(port, "POST", "/api/auth/reset-password",
+                               body={"email": "gmailuser@example.com", "token": reset_token,
+                                     "new_password": "Other1234"})
+            check("gmail reset reuse 400", status == 400, str(body))
+            status, body = req(port, "POST", "/api/login",
+                               body={"username": "gmailuser", "password": "Gmail1234"})
+            check("gmail login old password 401", status == 401, str(body))
+            status, body = req(port, "POST", "/api/login",
+                               body={"username": "gmailuser", "password": "NewPass123"})
+            check("gmail login new password 200", status == 200 and "token" in body, str(body))
+            token_gmail = body.get("token", token_gmail)
+            # Expired reset token (expiry pushed into the past in
+            # auth_tokens.txt; the server reads it fresh).
+            status, body = req(port, "POST", "/api/auth/forgot-password",
+                               body={"email": "gmailuser2@example.com"})
+            check("gmail forgot second user 200", status == 200, str(body))
+            reset_token2 = mail_token(tmp, "gmailuser2@example.com", "Reset your password", "reset")
+            check("gmail second reset token in mail", bool(reset_token2))
+            lines = open(auth_path).read().splitlines()
+            open(auth_path, "w").write("\n".join(
+                "|".join(p[:6] + ["1"]) if len(p) == 7 and p[0] == "gmailuser2" else ln
+                for ln, p in ((ln, ln.split("|")) for ln in lines)) + "\n")
+            status, body = req(port, "POST", "/api/auth/reset-password",
+                               body={"email": "gmailuser2@example.com", "token": reset_token2,
+                                     "new_password": "NewPass123"})
+            check("gmail reset expired token 400", status == 400, str(body))
+            # Task-complete mail: only on a real transition to
+            # Completed, to the owner only, once per transition.
+            status, body = req(port, "POST", "/api/tasks", token=token_gmail,
+                               body={"title": "GmailTask", "urgency": 8, "importance": 8,
+                                     "deadline": "2026-12-10"})
+            check("gmail task create", status in (200, 201) and body.get("id"), str(body))
+            gmail_task = body.get("id")
+            if gmail_task is not None:
+                status, body = req(port, "PATCH", f"/api/tasks/{gmail_task}", token=token_gmail,
+                                   body={"status": "In Progress"})
+                check("gmail task In Progress no mail", status == 200 and
+                      mail_count(tmp, "gmailuser@example.com", "Task completed") == 0, str(body))
+                status, body = req(port, "PATCH", f"/api/tasks/{gmail_task}", token=token_gmail,
+                                   body={"status": "Completed"})
+                check("gmail task Completed mails once", status == 200 and
+                      mail_count(tmp, "gmailuser@example.com", "Task completed") == 1, str(body))
+                tmail = mail_body(tmp, "gmailuser@example.com", "Task completed")
+                check("gmail task mail names the task", tmail is not None and "GmailTask" in tmail)
+                status, body = req(port, "PATCH", f"/api/tasks/{gmail_task}", token=token_gmail,
+                                   body={"status": "Completed"})
+                check("gmail task Completed again no new mail", status == 200 and
+                      mail_count(tmp, "gmailuser@example.com", "Task completed") == 1, str(body))
+            # Legacy user (olduser, no email on file) completes a
+            # task: 200, no mail to anyone, no crash. (Use `t`,
+            # the token refreshed after the mid-test server
+            # restart — token_old died with the old process.)
+            status, body = req(port, "POST", "/api/tasks", token=t,
+                               body={"title": "LegacyTask", "urgency": 5, "importance": 5,
+                                     "deadline": "2026-12-10"})
+            check("gmail legacy task create", status in (200, 201) and body.get("id"), str(body))
+            legacy_task = body.get("id")
+            if legacy_task is not None:
+                status, body = req(port, "PATCH", f"/api/tasks/{legacy_task}", token=t,
+                                   body={"status": "Completed"})
+                check("gmail legacy task Completed 200", status == 200, str(body))
+                check("gmail legacy task Completed no mail",
+                      mail_count(tmp, None, "Task completed") == 1, str(body))
         status, body = req(port, "POST", "/api/logout", token=t)
         check("logout", status == 200, str(body))
         status, body = req(port, "GET", "/api/overview", token=t)

@@ -36,6 +36,8 @@ import time
 import urllib.error
 import urllib.request
 
+from gmail_helper import verify_user
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLIENT_ID = "123456789-test.apps.googleusercontent.com"
 OTHER_CLIENT_ID = "999999999-other.apps.googleusercontent.com"
@@ -214,10 +216,13 @@ def login(port, username, password):
                body={"username": username, "password": password})
 
 
-def register(port, username, password):
+def register(port, username, password, email=None):
+    # Gmail batch (2026-12-06): registration takes an email.
+    if email is None:
+        email = f"{username}@example.com"
     return req(port, "POST", "/api/register",
                body={"username": username, "password": password,
-                     "confirm_password": password})
+                     "confirm_password": password, "email": email})
 
 
 # ---------------------------------------------------------------- pg helpers
@@ -276,7 +281,13 @@ def run_suite(label, port, tmp, db_url, tmpdir, key1, key2):
               status == 200 and body.get("username") == "zara", str(body))
 
         # -- username derivation on collision ---------------------
-        status, body = register(port, "alice", "Alice1234")
+        # Gmail batch: alice registers with a DIFFERENT email
+        # (alicepw@) so the Google token's email (alice@) does
+        # not collide on email — only the username "alice" is
+        # taken, which is what the derivation below tests. A
+        # Google token whose email DOES match a password
+        # account's email is blocked with 409 (checked next).
+        status, body = register(port, "alice", "Alice1234", email="alicepw@example.com")
         check(f"{label}: password user alice registers",
               status == 201, str(body))
         tok = mint_token(tmpdir, key1_pem, "key1",
@@ -287,6 +298,15 @@ def run_suite(label, port, tmp, db_url, tmpdir, key1, key2):
               status == 200 and body.get("username") == "alice-111111"
               and body.get("role") == "USER", str(body))
         token_alice = body.get("token", "")
+        # Gmail batch: the same email on a password account
+        # blocks Google creation with 409 (sign in with the
+        # password, then link Google from the profile).
+        tok = mint_token(tmpdir, key1_pem, "key1",
+                         make_claims(sub="222222222222222222222",
+                                     email="alicepw@example.com"))
+        status, body = google_signin(port, tok)
+        check(f"{label}: google email matching password account -> 409",
+              status == 409, str(body))
 
         # -- token failures ---------------------------------------
         tok = mint_token(tmpdir, key2_pem, "key1",
@@ -371,6 +391,10 @@ def run_suite(label, port, tmp, db_url, tmpdir, key1, key2):
         status, body = register(port, "bob", "Bob12345")
         check(f"{label}: password user bob registers",
               status == 201, str(body))
+        # Gmail batch: bob must verify his email before the
+        # password login below (C++ server gate).
+        ok, why = verify_user(f"http://127.0.0.1:{port}", tmp, "bob", "bob@example.com")
+        check(f"{label}: bob verifies email", ok, why)
         status, body = login(port, "bob", "Bob12345")
         token_bob = body.get("token", "")
         check(f"{label}: bob logs in", status == 200 and token_bob, str(body))
@@ -400,6 +424,10 @@ def run_suite(label, port, tmp, db_url, tmpdir, key1, key2):
         status, body = register(port, "carol", "Carol123")
         check(f"{label}: password user carol registers",
               status == 201, str(body))
+        # Gmail batch: carol must verify her email before the
+        # password login below (C++ server gate).
+        ok, why = verify_user(f"http://127.0.0.1:{port}", tmp, "carol", "carol@example.com")
+        check(f"{label}: carol verifies email", ok, why)
         status, body = login(port, "carol", "Carol123")
         token_carol = body.get("token", "")
         status, body = req(port, "POST", "/api/auth/google/link",
