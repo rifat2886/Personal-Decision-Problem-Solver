@@ -13,7 +13,7 @@
 //   SMTP_PASS   Gmail app password (NOT the account password)
 //   SMTP_FROM   From address shown on the mail (default SMTP_USER)
 //   APP_URL     public base URL used inside mail links, e.g.
-//               http://160.236.59.158:8000 (default http://localhost:8000)
+//               http://172.198.164.69 (default http://localhost:8000)
 //
 // Log mode: when SMTP is not configured (or libcurl was not compiled
 // in), sendMail() does NOT touch the network. It appends one JSON
